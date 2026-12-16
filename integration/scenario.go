@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	clientv1 "github.com/juanfont/headscale/gen/client/v1"
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
 	"github.com/juanfont/headscale/hscontrol/capver"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
@@ -524,7 +526,7 @@ func (s *Scenario) CreatePreAuthKey(
 	user uint64,
 	reusable bool,
 	ephemeral bool,
-) (*clientv1.PreAuthKey, error) {
+) (*clientv0.CreatedAuthKey, error) {
 	if headscale, err := s.Headscale(); err == nil { //nolint:noinlineerr
 		key, err := headscale.CreateAuthKey(user, reusable, ephemeral)
 		if err != nil {
@@ -539,7 +541,7 @@ func (s *Scenario) CreatePreAuthKey(
 
 // CreatePreAuthKeyWithOptions creates a "pre authorised key" with the specified options
 // to be created in the Headscale instance on behalf of the [Scenario].
-func (s *Scenario) CreatePreAuthKeyWithOptions(opts hsic.AuthKeyOptions) (*clientv1.PreAuthKey, error) {
+func (s *Scenario) CreatePreAuthKeyWithOptions(opts hsic.AuthKeyOptions) (*clientv0.CreatedAuthKey, error) {
 	headscale, err := s.Headscale()
 	if err != nil {
 		return nil, fmt.Errorf("creating preauth key with options: %w", errNoHeadscaleAvailable)
@@ -560,7 +562,7 @@ func (s *Scenario) CreatePreAuthKeyWithTags(
 	reusable bool,
 	ephemeral bool,
 	tags []string,
-) (*clientv1.PreAuthKey, error) {
+) (*clientv0.CreatedAuthKey, error) {
 	headscale, err := s.Headscale()
 	if err != nil {
 		return nil, fmt.Errorf("creating preauth key with tags: %w", errNoHeadscaleAvailable)
@@ -576,7 +578,7 @@ func (s *Scenario) CreatePreAuthKeyWithTags(
 
 // CreateUser creates a [User] to be created in the
 // Headscale instance on behalf of the [Scenario].
-func (s *Scenario) CreateUser(user string) (*clientv1.User, error) {
+func (s *Scenario) CreateUser(user string) (*clientv0.User, error) {
 	if headscale, err := s.Headscale(); err == nil { //nolint:noinlineerr
 		u, err := headscale.CreateUser(user)
 		if err != nil {
@@ -929,7 +931,7 @@ func (s *Scenario) createHeadscaleEnvWithTags(
 	}
 
 	for _, user := range s.spec.Users {
-		var u *clientv1.User
+		var u *clientv0.User
 
 		if s.spec.OIDCSkipUserCreation {
 			// Only register locally — OIDC login will create the headscale user.
@@ -968,7 +970,7 @@ func (s *Scenario) createHeadscaleEnvWithTags(
 			}
 		} else {
 			// Use tagged PreAuthKey if tags are provided (tags-as-identity model)
-			var key *clientv1.PreAuthKey
+			var key *clientv0.CreatedAuthKey
 			if len(preAuthKeyTags) > 0 {
 				key, err = s.CreatePreAuthKeyWithTags(mustParseID(u.Id), true, false, preAuthKeyTags)
 			} else {
@@ -1103,8 +1105,9 @@ func (j *debugJar) Dump(w io.Writer) {
 	for domain, paths := range j.store {
 		fmt.Fprintf(w, "Domain: %s\n", domain)
 
+		// A cookie's path can hold the auth ID (/register/confirm/<id>).
 		for path, byName := range paths {
-			fmt.Fprintf(w, "  Path: %s\n", path)
+			fmt.Fprintf(w, "  Path: %s\n", dockertestutil.Redact(path))
 
 			for _, c := range byName {
 				fmt.Fprintf(
@@ -1143,7 +1146,7 @@ func newLoginHTTPClient(hostname string) (*http.Client, error) {
 
 // doLoginURL visits the given login URL and returns the body as a string.
 func doLoginURL(hostname string, loginURL *url.URL) (string, error) {
-	log.Printf("%s login url: %s\n", hostname, loginURL.String())
+	log.Printf("%s login url: %s\n", hostname, dockertestutil.Redact(loginURL.String()))
 
 	hc, err := newLoginHTTPClient(hostname)
 	if err != nil {
@@ -1173,13 +1176,13 @@ func doLoginURLWithClient(hostname string, loginURL *url.URL, hc *http.Client, f
 		return "", nil, fmt.Errorf("%s login url is nil", hostname) //nolint:err113
 	}
 
-	log.Printf("%s logging in with url: %s", hostname, loginURL.String())
+	log.Printf("%s logging in with url: %s", hostname, dockertestutil.Redact(loginURL.String()))
 
 	ctx := context.Background()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, loginURL.String(), nil)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s creating http request: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(err, "%s creating http request: %v", hostname, err)
 	}
 
 	originalRedirect := hc.CheckRedirect
@@ -1195,13 +1198,13 @@ func doLoginURLWithClient(hostname string, loginURL *url.URL, hc *http.Client, f
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s sending http request: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(err, "%s sending http request: %v", hostname, err)
 	}
 	defer resp.Body.Close()
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s reading response body: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(err, "%s reading response body: %v", hostname, err)
 	}
 
 	body := string(bodyBytes)
@@ -1210,18 +1213,18 @@ func doLoginURLWithClient(hostname string, loginURL *url.URL, hc *http.Client, f
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
 		redirectURL, err = resp.Location()
 		if err != nil {
-			return body, nil, fmt.Errorf("%s resolving redirect location: %w", hostname, err)
+			return body, nil, dockertestutil.Redactf(err, "%s resolving redirect location: %v", hostname, err)
 		}
 	}
 
 	if followRedirects && resp.StatusCode != http.StatusOK {
-		log.Printf("body: %s", body)
+		log.Printf("body: %s", dockertestutil.Redact(body))
 
 		return body, redirectURL, fmt.Errorf("%s unexpected status code %d", hostname, resp.StatusCode) //nolint:err113
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
-		log.Printf("body: %s", body)
+		log.Printf("body: %s", dockertestutil.Redact(body))
 
 		return body, redirectURL, fmt.Errorf("%s unexpected status code %d", hostname, resp.StatusCode) //nolint:err113
 	}
@@ -1307,10 +1310,10 @@ func submitConfirmForm(
 	// absolute and a relative action both work.
 	confirmURL, err := prevResp.Request.URL.Parse(formAction)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s confirm form: resolving action %q: %w", hostname, formAction, err)
+		return "", nil, dockertestutil.Redactf(err, "%s confirm form: resolving action %q: %v", hostname, formAction, err)
 	}
 
-	log.Printf("%s auto-submitting confirm form: %s", hostname, confirmURL)
+	log.Printf("%s auto-submitting confirm form: %s", hostname, dockertestutil.Redact(confirmURL.String()))
 
 	formData := url.Values{
 		registerConfirmCSRFField: {csrfToken},
@@ -1320,53 +1323,52 @@ func submitConfirmForm(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, confirmURL.String(), strings.NewReader(formData.Encode()))
 	if err != nil {
-		return "", nil, fmt.Errorf("%s creating confirm request: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(err, "%s creating confirm request: %v", hostname, err)
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	confirmResp, err := hc.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s sending confirm request: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(err, "%s sending confirm request: %v", hostname, err)
 	}
 	defer confirmResp.Body.Close()
 
 	confirmBytes, err := io.ReadAll(confirmResp.Body)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s reading confirm response: %w", hostname, err)
+		return "", nil, dockertestutil.Redactf(err, "%s reading confirm response: %v", hostname, err)
 	}
 
 	if confirmResp.StatusCode != http.StatusOK {
-		return string(confirmBytes), nil, fmt.Errorf( //nolint:err113
-			"%s confirm returned status %d: %s",
-			hostname, confirmResp.StatusCode, string(confirmBytes),
+		return string(confirmBytes), nil, dockertestutil.Redactf(errConfirmStatus,
+			"%s confirm returned status %d: %s", hostname, confirmResp.StatusCode, string(confirmBytes),
 		)
 	}
 
 	return string(confirmBytes), nil, nil
 }
 
-var errParseAuthPage = errors.New("parsing auth page")
+var (
+	errParseAuthPage = errors.New("parsing auth page")
+	errConfirmStatus = errors.New("confirm form refused")
+)
 
+// authIDPattern is an auth ID, as the login and SSH-check pages print it.
+var authIDPattern = regexp.MustCompile(`hskey-authreq-[0-9a-f]{24}`)
+
+// runHeadscaleRegister answers the registration that a login page names, as
+// an admin would, for userStr.
 func (s *Scenario) runHeadscaleRegister(userStr string, body string) error {
-	// see api.go HTML template
-	codeSep := strings.Split(body, "</code>")
-	if len(codeSep) != 2 {
+	key := authIDPattern.FindString(body)
+	if key == "" {
 		return errParseAuthPage
 	}
 
-	keySep := strings.Split(codeSep[0], "--auth-id ")
-	if len(keySep) != 2 {
-		return errParseAuthPage
-	}
-
-	key := keySep[1]
-	key = strings.SplitN(key, " ", 2)[0]
-	log.Printf("registering node %s", key)
+	log.Printf("registering node %s", dockertestutil.Redact(key))
 
 	if headscale, err := s.Headscale(); err == nil { //nolint:noinlineerr
 		_, err = headscale.Execute(
-			[]string{"headscale", "auth", "register", "--user", userStr, "--auth-id", key},
+			[]string{"headscale", "auth", "register", key, userStr},
 		)
 		if err != nil {
 			log.Printf("registering node: %s", err)
@@ -1378,6 +1380,24 @@ func (s *Scenario) runHeadscaleRegister(userStr string, body string) error {
 	}
 
 	return fmt.Errorf("finding headscale: %w", errNoHeadscaleAvailable)
+}
+
+// pageCommand is the command a login or SSH-check page tells the admin to
+// run, as words, with user in place of the page's placeholder for one.
+func pageCommand(body, user string) ([]string, error) {
+	_, rest, ok := strings.Cut(body, "<code>")
+	if !ok {
+		return nil, errParseAuthPage
+	}
+
+	code, _, ok := strings.Cut(rest, "</code>")
+	if !ok {
+		return nil, errParseAuthPage
+	}
+
+	code = strings.ReplaceAll(html.UnescapeString(code), "USERNAME", user)
+
+	return strings.Fields(code), nil
 }
 
 type LoggingRoundTripper struct {
@@ -1394,13 +1414,15 @@ func (t LoggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, err
 	}
 
+	// The URL and a cookie's path can hold the auth ID. The source check
+	// cannot follow what net/http hands a RoundTripper, so this masks it all.
 	//nolint:gosec // G706: integration-only log of trusted scenario state
-	log.Printf(`
+	log.Print(dockertestutil.Redact(fmt.Sprintf(`
 ---
 %s - method: %s | url: %s
 %s - status: %d | cookies: %+v
 ---
-`, t.Hostname, req.Method, req.URL.String(), t.Hostname, resp.StatusCode, resp.Cookies())
+`, t.Hostname, req.Method, req.URL.String(), t.Hostname, resp.StatusCode, resp.Cookies())))
 
 	return resp, nil
 }
@@ -1565,7 +1587,7 @@ func (o *scenarioOIDC) Issuer() string {
 		panic("OIDC has not been created")
 	}
 
-	return o.cfg.Issuer
+	return string(o.cfg.Issuer)
 }
 
 func (o *scenarioOIDC) ClientSecret() string {
@@ -1573,7 +1595,7 @@ func (o *scenarioOIDC) ClientSecret() string {
 		panic("OIDC has not been created")
 	}
 
-	return o.cfg.ClientSecret
+	return string(o.cfg.ClientSecret)
 }
 
 func (o *scenarioOIDC) ClientID() string {
@@ -1611,7 +1633,7 @@ func (s *Scenario) runMockOIDC(accessTTL time.Duration, users []mockoidc.MockUse
 
 	mockOidcOptions := &dockertest.RunOptions{
 		Name:         hostname,
-		Cmd:          []string{"headscale", "mockoidc"},
+		Cmd:          []string{"headscale", "debug", "mockoidc"},
 		ExposedPorts: []string{portNotation},
 		PortBindings: map[docker.Port][]docker.PortBinding{
 			docker.Port(portNotation): {{HostPort: strconv.Itoa(port)}},
@@ -1708,13 +1730,13 @@ func (s *Scenario) runMockOIDC(accessTTL time.Duration, users []mockoidc.MockUse
 	}
 
 	s.mockOIDC.cfg = &types.OIDCConfig{
-		Issuer: fmt.Sprintf(
+		Issuer: types.HTTPURL(fmt.Sprintf(
 			"http://%s/oidc",
 			hostEndpoint,
-		),
-		ClientID:                   "superclient",
-		ClientSecret:               "supersecret",
-		OnlyStartIfOIDCIsAvailable: true,
+		)),
+		ClientID:                 "superclient",
+		ClientSecret:             "supersecret",
+		RequireProviderAtStartup: true,
 	}
 
 	log.Printf("headscale mock oidc is ready for tests at %s", hostEndpoint)

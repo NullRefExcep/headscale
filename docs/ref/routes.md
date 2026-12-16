@@ -37,31 +37,30 @@ Finally, [enable IP forwarding](#enable-ip-forwarding) to route traffic.
 
 #### Enable the subnet router on the control server
 
-The routes of a tailnet can be displayed with the `headscale nodes list-routes` command. A subnet router with the
+The routes of a tailnet can be displayed with the `headscale nodes routes list` command. A subnet router with the
 hostname `myrouter` announced the IPv4 networks `10.0.0.0/8` and `192.168.0.0/24`. Those need to be approved before they
 can be used.
 
 ```console
-$ headscale nodes list-routes
-ID | Hostname | Approved | Available      | Serving (Primary)
-1  | myrouter |          | 10.0.0.0/8     |
-   |          |          | 192.168.0.0/24 |
+$ headscale nodes routes list
+ID  NAME      ENABLED  ADVERTISED                  SERVING
+1   myrouter           10.0.0.0/8, 192.168.0.0/24
 ```
 
-Approve all desired routes of a subnet router by specifying them as comma separated list:
+Approve all desired routes of a subnet router by specifying them as comma separated list. The list replaces the routes
+the node had approved before; `headscale nodes routes clear` removes them all:
 
 ```console
-$ headscale nodes approve-routes --identifier 1 --routes 10.0.0.0/8,192.168.0.0/24
-Node updated
+$ headscale nodes routes set myrouter 10.0.0.0/8,192.168.0.0/24
+Node 1 (myrouter) enabled routes: 10.0.0.0/8, 192.168.0.0/24.
 ```
 
 The node `myrouter` can now route the IPv4 networks `10.0.0.0/8` and `192.168.0.0/24` for the tailnet.
 
 ```console
-$ headscale nodes list-routes
-ID | Hostname | Approved       | Available      | Serving (Primary)
-1  | myrouter | 10.0.0.0/8     | 10.0.0.0/8     | 10.0.0.0/8
-   |          | 192.168.0.0/24 | 192.168.0.0/24 | 192.168.0.0/24
+$ headscale nodes routes list
+ID  NAME      ENABLED                     ADVERTISED                  SERVING
+1   myrouter  10.0.0.0/8, 192.168.0.0/24  10.0.0.0/8, 192.168.0.0/24  10.0.0.0/8, 192.168.0.0/24
 ```
 
 #### Use the subnet router
@@ -166,31 +165,29 @@ Finally, [enable IP forwarding](#enable-ip-forwarding) to route traffic.
 
 #### Enable the exit node on the control server
 
-The routes of a tailnet can be displayed with the `headscale nodes list-routes` command. An exit node can be recognized
-by its announced routes: `0.0.0.0/0` for IPv4 and `::/0` for IPv6. The exit node with the hostname `myexit` is already
-available, but needs to be approved:
+The routes of a tailnet can be displayed with the `headscale nodes routes list` command. An exit node can be
+recognized by its announced routes: `0.0.0.0/0` for IPv4 and `::/0` for IPv6, which the list shows as `exit`. The exit
+node with the hostname `myexit` is already available, but needs to be approved:
 
 ```console
-$ headscale nodes list-routes
-ID | Hostname | Approved | Available | Serving (Primary)
-1  | myexit   |          | 0.0.0.0/0 |
-   |          |          | ::/0      |
+$ headscale nodes routes list
+ID  NAME    ENABLED  ADVERTISED  SERVING
+1   myexit           exit
 ```
 
-For exit nodes, it is sufficient to approve either the IPv4 or IPv6 route. The other will be approved automatically.
+For exit nodes, approve `exit`, which is both routes. Approving either `0.0.0.0/0` or `::/0` approves the other too.
 
 ```console
-$ headscale nodes approve-routes --identifier 1 --routes 0.0.0.0/0
-Node updated
+$ headscale nodes routes set myexit exit
+Node 1 (myexit) enabled routes: exit.
 ```
 
 The node `myexit` is now approved as exit node for the tailnet:
 
 ```console
-$ headscale nodes list-routes
-ID | Hostname | Approved  | Available | Serving (Primary)
-1  | myexit   | 0.0.0.0/0 | 0.0.0.0/0 | 0.0.0.0/0
-   |          | ::/0      | ::/0      | ::/0
+$ headscale nodes routes list
+ID  NAME    ENABLED  ADVERTISED  SERVING
+1   myexit  exit     exit        exit
 ```
 
 #### Use the exit node
@@ -206,9 +203,11 @@ for how to use an exit node on different operating systems.
 
 ### Restrict the use of an exit node with a policy
 
-An exit node is offered to all nodes in a tailnet. By default, without a policy enabled, all nodes in a tailnet can
-select and use an exit node. Configure `autogroup:internet` in a policy rule to restrict who can use _any_ of the
-available exit nodes.
+By default, without a policy enabled, all nodes in a tailnet can select and use an exit node. With a policy, a node can
+use an exit node only if one of its rules allows access to the internet: `autogroup:internet`, `*` or a public IP
+address. Through the exit node, it can reach only the addresses its rules allow. Rules that allow access only to nodes
+in the tailnet or to private subnets do not offer exit nodes. Configure `autogroup:internet` in a policy rule to restrict
+who can use _any_ of the available exit nodes.
 
 ```json title="Example use of autogroup:internet"
 {
@@ -250,6 +249,13 @@ tagged with `tag:exit1` while user `bob` can only use an exit node tagged with `
   ]
 }
 ```
+
+A user who matches several `via` grants can use the exit nodes of all of them. A `via` grant does not hide exit nodes
+from a user who also has a rule that allows access to the internet without `via`. Such a user can use all exit nodes.
+
+A grant with `via` accepts only prefixes, hosts and `autogroup:internet` as `dst`, and no prefix that overlaps the
+Tailscale address ranges, except the 4via6 range. A policy that uses anything else is refused, and a stored one stops
+Headscale at startup; see [refused policies](policy.md#refused-policies).
 
 ### Automatically approve an exit node with auto approvers
 
@@ -344,6 +350,10 @@ availability](https://tailscale.com/docs/how-to/set-up-high-availability#subnet-
 
 This feature is enabled by default when at least two nodes advertise the same prefix. See the configuration options
 `node.routes.ha` in the [configuration file](configuration.md) for details.
+
+Of the routers that are online, healthy and not expired, the one connected to Headscale the longest serves a route. A
+router that reconnects becomes a standby, while a router that stays connected takes its routes back once it is approved,
+healthy or unexpired again. When none is available, the route stays with the router that served it last.
 
 ## Troubleshooting
 

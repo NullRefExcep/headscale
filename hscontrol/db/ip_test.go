@@ -15,52 +15,6 @@ import (
 	"tailscale.com/net/tsaddr"
 )
 
-func TestIPAllocatorReassignment(t *testing.T) {
-	alloc, err := NewIPAllocator(nil, mpp("100.64.0.0/10"), mpp("fd7a:115c:a1e0::/48"), types.IPAllocationStrategySequential)
-	require.NoError(t, err)
-
-	first := []netip.Addr{na("100.64.0.1"), na("fd7a:115c:a1e0::1")}
-	second := []netip.Addr{na("100.64.0.42"), first[1]}
-	require.NoError(t, alloc.ReserveReassignedIPs(nil, first))
-	alloc.CompleteReassignedIPs(nil, first, true)
-	require.ErrorIs(t, alloc.ReserveReassignedIPs(nil, first), ErrIPInUse)
-
-	require.NoError(t, alloc.ReserveReassignedIPs(first, second))
-	require.ErrorIs(t, alloc.ReserveReassignedIPs(nil, second), ErrIPInUse)
-	alloc.CompleteReassignedIPs(first, second, false)
-	require.NoError(t, alloc.ReserveReassignedIPs(nil, []netip.Addr{second[0]}))
-	alloc.CompleteReassignedIPs(nil, []netip.Addr{second[0]}, false)
-
-	require.NoError(t, alloc.ReserveReassignedIPs(first, second))
-	alloc.CompleteReassignedIPs(first, second, true)
-	require.NoError(t, alloc.ReserveReassignedIPs(nil, []netip.Addr{first[0]}))
-}
-
-func TestIPAllocatorReassignmentRejectsInvalidIPs(t *testing.T) {
-	alloc, err := NewIPAllocator(nil, mpp("100.64.0.0/10"), mpp("fd7a:115c:a1e0::/48"), types.IPAllocationStrategySequential)
-	require.NoError(t, err)
-
-	for _, tc := range []struct {
-		ip   string
-		want error
-	}{
-		{"192.0.2.1", ErrIPOutsidePrefix},
-		{"fd00::1", ErrIPOutsidePrefix},
-		{"100.64.0.0", ErrIPReserved},
-		{"100.127.255.255", ErrIPReserved},
-		{"100.100.0.2", ErrIPReserved},
-		{"100.100.100.1", ErrIPReserved},
-		{"100.101.102.103", ErrIPReserved},
-		{"100.115.92.1", ErrIPReserved},
-		{"fd7a:115c:a1e0::53", ErrIPReserved},
-	} {
-		t.Run(tc.ip, func(t *testing.T) {
-			err := alloc.ReserveReassignedIPs(nil, []netip.Addr{na(tc.ip)})
-			require.ErrorIs(t, err, tc.want)
-		})
-	}
-}
-
 var mpp = func(pref string) *netip.Prefix {
 	p := netip.MustParsePrefix(pref)
 	return &p
@@ -71,6 +25,112 @@ var na = netip.MustParseAddr
 var nap = func(pref string) *netip.Addr {
 	n := na(pref)
 	return &n
+}
+
+// TestIPAllocatorPrefixOverlappingTheViaRange pins that a prefix overlapping
+// the via range hands out no address inside it, whatever its shape: the walk
+// starts past the range and crosses it whole. When the prefix is the range
+// itself, nothing is left to allocate, and when a wrapping walk lands on the
+// prefix's first address — inside the range — only the used pool keeps it
+// from being handed out. The wrap is driven under the sequential strategy
+// alone: the walk is shared, only its start differs by strategy, and a random
+// start cannot be aimed at the top of the prefix without filling it.
+func TestIPAllocatorPrefixOverlappingTheViaRange(t *testing.T) {
+	via := tsaddr.TailscaleViaRange()
+
+	// A /63 whose first half is the via range.
+	overlapping := netip.PrefixFrom(via.Masked().Addr(), via.Bits()-1)
+	_, viaTop := util.GetIPPrefixEndpoints(via)
+	firstPast := viaTop.Next()
+
+	for _, strategy := range []types.IPAllocationStrategy{
+		types.IPAllocationStrategySequential,
+		types.IPAllocationStrategyRandom,
+	} {
+		t.Run(string(strategy), func(t *testing.T) {
+			alloc, err := NewIPAllocator(nil, nil, &via, strategy)
+			require.NoError(t, err)
+
+			_, _, err = alloc.Next()
+			require.ErrorIs(t, err, ErrCouldNotAllocateIP, "a prefix that is the via range holds no node address")
+
+			alloc, err = NewIPAllocator(nil, nil, &overlapping, strategy)
+			require.NoError(t, err)
+
+			for i := range 8 {
+				_, got, err := alloc.Next()
+				require.NoError(t, err)
+				require.False(t, via.Contains(*got), "an address in the via range is a route, never a node's")
+
+				if strategy == types.IPAllocationStrategySequential && i == 0 {
+					require.Equal(t, firstPast, *got, "the walk starts past the range, not inside it")
+				}
+			}
+		})
+	}
+
+	// The wrap: from just below the top of the /63 the walk leaves the
+	// prefix and lands on its first address, in the via range. The used
+	// pool holds it — the endpoints NewIPAllocator seeds — and the walk
+	// goes on past the range.
+	alloc, err := NewIPAllocator(nil, nil, &overlapping, types.IPAllocationStrategySequential)
+	require.NoError(t, err)
+
+	_, top := util.GetIPPrefixEndpoints(overlapping)
+	alloc.usedIPs.Add(top)
+	alloc.usedIPs.Add(top.Prev())
+	alloc.usedIPs.Add(top.Prev().Prev())
+
+	got, err := alloc.next(top.Prev().Prev().Prev(), &overlapping)
+	require.NoError(t, err)
+	require.Equal(t, firstPast, *got, "a wrapped walk hands out the address past the range, not the range's first")
+}
+
+func TestIPAllocatorSequentialReusesFreedIPs(t *testing.T) {
+	prefix := netip.MustParsePrefix("100.64.0.0/29")
+	alloc, err := NewIPAllocator(
+		nil, &prefix, nil, types.IPAllocationStrategySequential,
+	)
+	require.NoError(t, err)
+
+	issued := make([]netip.Addr, 0, 6)
+
+	for range 6 {
+		ip, _, err := alloc.Next()
+		require.NoError(t, err)
+
+		issued = append(issued, *ip)
+	}
+
+	_, _, err = alloc.Next()
+	require.ErrorIs(t, err, ErrCouldNotAllocateIP)
+
+	alloc.FreeIPs([]netip.Addr{issued[1]})
+	ip, _, err := alloc.Next()
+	require.NoError(t, err)
+	require.Equal(t, issued[1], *ip)
+	alloc.FreeIPs([]netip.Addr{issued[0], issued[4]})
+	ip, _, err = alloc.Next()
+	require.NoError(t, err)
+	require.Equal(t, issued[4], *ip, "advance before wrapping to an earlier hole")
+	ip, _, err = alloc.Next()
+	require.NoError(t, err)
+	require.Equal(t, issued[0], *ip)
+}
+
+func TestIPAllocatorSequentialChurn(t *testing.T) {
+	prefix4 := netip.MustParsePrefix("100.64.0.0/30")
+	prefix6 := netip.MustParsePrefix("fd7a:115c:a1e0::/126")
+	alloc, err := NewIPAllocator(
+		nil, &prefix4, &prefix6, types.IPAllocationStrategySequential,
+	)
+	require.NoError(t, err)
+
+	for range 20 {
+		ip4, ip6, err := alloc.Next()
+		require.NoError(t, err)
+		alloc.FreeIPs([]netip.Addr{*ip4, *ip6})
+	}
 }
 
 func TestIPAllocatorSequential(t *testing.T) {
@@ -529,7 +589,7 @@ func TestBackfillIPAddresses(t *testing.T) {
 }
 
 func TestIPAllocatorNextNoReservedIPs(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	defer db.Close()
@@ -544,23 +604,145 @@ func TestIPAllocatorNextNoReservedIPs(t *testing.T) {
 		t.Fatalf("failed to set up ip alloc: %s", err)
 	}
 
-	for _, tc := range []struct {
-		name, previous, want string
-	}{
-		{"reserved 100.100.0.0/24", "100.99.255.255", "100.100.1.0"},
-		{"reserved 100.100.100.0/24", "100.100.99.255", "100.100.101.0"},
-		{"reserved tshello address", "100.101.102.102", "100.101.102.104"},
-		{"ChromeOS VM range", "100.115.91.255", "100.115.94.0"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			next, err := alloc.next(na(tc.previous), new(tsaddr.CGNATRange()))
-			require.NoError(t, err)
-			assert.Equal(t, na(tc.want), *next)
-		})
-	}
+	// Validate that we do not give out 100.100.100.100
+	nextQuad100, err := alloc.next(na("100.100.100.99"), new(tsaddr.CGNATRange()))
+	require.NoError(t, err)
+	assert.Equal(t, na("100.100.101.0"), *nextQuad100)
 
 	// Validate that we do not give out fd7a:115c:a1e0::53
-	nextQuad100v6, err := alloc.next(na("fd7a:115c:a1e0::52"), new(tsaddr.TailscaleULARange()))
+	nextQuad100v6, err := alloc.next(
+		na("fd7a:115c:a1e0::52"),
+		new(tsaddr.TailscaleULARange()),
+	)
 	require.NoError(t, err)
 	assert.Equal(t, na("fd7a:115c:a1e0::54"), *nextQuad100v6)
+
+	// Validate that we do not give out fd7a:115c:a1e0::53
+	nextChrome, err := alloc.next(na("100.115.91.255"), new(tsaddr.CGNATRange()))
+	t.Logf("chrome: %s", nextChrome.String())
+	require.NoError(t, err)
+	assert.Equal(t, na("100.115.94.0"), *nextChrome)
+
+	// Validate that we do not give out the via range: the client reads
+	// its addresses as IPv4 routes mapped into IPv6, never as a node's.
+	nextVia, err := alloc.next(
+		na("fd7a:115c:a1e0:b19:ffff:ffff:ffff:ffff"),
+		new(tsaddr.TailscaleULARange()),
+	)
+	require.NoError(t, err)
+	assert.Equal(t, na("fd7a:115c:a1e0:b1b::"), *nextVia)
+}
+
+// TestIPAllocatorNextIPv6OnlyExhausted pins that an IPv6 failure with no IPv4
+// prefix has no IPv4 address to release.
+func TestIPAllocatorNextIPv6OnlyExhausted(t *testing.T) {
+	alloc, err := NewIPAllocator(nil, nil, mpp("fd7a:115c:a1e0::/127"), types.IPAllocationStrategySequential)
+	require.NoError(t, err)
+
+	_, _, err = alloc.Next()
+	require.ErrorIs(t, err, ErrCouldNotAllocateIP)
+}
+
+// TestIPAllocatorNextReleasesIPv4WhenIPv6Fails uses a /127 because both of its
+// addresses are reserved as network and broadcast, so IPv6 always fails. Both
+// /30 addresses must stay free afterwards; the prev4 restore only shows under
+// sequential, as random ignores prev4.
+func TestIPAllocatorNextReleasesIPv4WhenIPv6Fails(t *testing.T) {
+	tests := []struct {
+		name     string
+		strategy types.IPAllocationStrategy
+	}{
+		{
+			name:     "sequential",
+			strategy: types.IPAllocationStrategySequential,
+		},
+		{
+			name:     "random",
+			strategy: types.IPAllocationStrategyRandom,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			alloc, err := NewIPAllocator(
+				nil,
+				mpp("100.64.0.0/30"),
+				mpp("fd7a:115c:a1e0::/127"),
+				tt.strategy,
+			)
+			require.NoError(t, err)
+
+			got4, got6, err := alloc.Next()
+			require.ErrorIs(t, err, ErrCouldNotAllocateIP)
+			assert.Nil(t, got4)
+			assert.Nil(t, got6)
+
+			got := make([]netip.Addr, 0, 2)
+
+			for range 2 {
+				ip, err := alloc.allocateNext(&alloc.prev4, alloc.prefix4)
+				require.NoError(t, err)
+
+				got = append(got, *ip)
+			}
+
+			assert.ElementsMatch(t, []netip.Addr{na("100.64.0.1"), na("100.64.0.2")}, got)
+		})
+	}
+}
+
+func TestIPAllocatorReassignment(t *testing.T) {
+	alloc, err := NewIPAllocator(
+		nil,
+		mpp("100.64.0.0/10"),
+		mpp("fd7a:115c:a1e0::/48"),
+		types.IPAllocationStrategySequential,
+	)
+	require.NoError(t, err)
+
+	first := []netip.Addr{na("100.64.0.1"), na("fd7a:115c:a1e0::1")}
+	second := []netip.Addr{na("100.64.0.42"), first[1]}
+	require.NoError(t, alloc.ReserveReassignedIPs(nil, first))
+	alloc.CompleteReassignedIPs(nil, first, true)
+	require.ErrorIs(t, alloc.ReserveReassignedIPs(nil, first), ErrIPInUse)
+
+	require.NoError(t, alloc.ReserveReassignedIPs(first, second))
+	require.ErrorIs(t, alloc.ReserveReassignedIPs(nil, second), ErrIPInUse)
+	alloc.CompleteReassignedIPs(first, second, false)
+	require.NoError(t, alloc.ReserveReassignedIPs(nil, []netip.Addr{second[0]}))
+	alloc.CompleteReassignedIPs(nil, []netip.Addr{second[0]}, false)
+
+	require.NoError(t, alloc.ReserveReassignedIPs(first, second))
+	alloc.CompleteReassignedIPs(first, second, true)
+	require.NoError(t, alloc.ReserveReassignedIPs(nil, []netip.Addr{first[0]}))
+}
+
+func TestIPAllocatorReassignmentRejectsInvalidIPs(t *testing.T) {
+	alloc, err := NewIPAllocator(
+		nil,
+		mpp("100.64.0.0/10"),
+		mpp("fd7a:115c:a1e0::/48"),
+		types.IPAllocationStrategySequential,
+	)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		ip   string
+		want error
+	}{
+		{"192.0.2.1", ErrIPOutsidePrefix},
+		{"fd00::1", ErrIPOutsidePrefix},
+		{"100.64.0.0", ErrIPReserved},
+		{"100.127.255.255", ErrIPReserved},
+		{"100.100.0.2", ErrIPReserved},
+		{"100.100.100.1", ErrIPReserved},
+		{"100.101.102.103", ErrIPReserved},
+		{"100.115.92.1", ErrIPReserved},
+		{"fd7a:115c:a1e0::53", ErrIPReserved},
+	} {
+		t.Run(tc.ip, func(t *testing.T) {
+			err := alloc.ReserveReassignedIPs(nil, []netip.Addr{na(tc.ip)})
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
 }

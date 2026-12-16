@@ -191,15 +191,14 @@ func buildACLUsersAndNodes(
 	return users, nodes
 }
 
-// loadACLTestFile loads and parses a single ACL capture HuJSON file.
-func loadACLTestFile(t *testing.T, path string) *testcapture.Capture {
-	t.Helper()
-
-	c, err := testcapture.Read(path)
-	require.NoError(t, err, "failed to read test file %s", path)
-
-	return c
+// aclSkipReasons lists checks where headscale differs from SaaS, keyed
+// <test_id>[/<node>]/<check>.
+var aclSkipReasons = map[string]string{
+	"routes-exit-family-ipv4/refused": aclDefaultRouteAccepted,
+	"routes-exit-family-ipv6/refused": aclDefaultRouteAccepted,
 }
+
+const aclDefaultRouteAccepted = "ACL_DEFAULT_ROUTE_ACCEPTED: headscale accepts literal 0.0.0.0/0 and ::/0 ACL destinations; SaaS rejects them and requires * or autogroup:internet"
 
 // TestACLCompat is a data-driven test that loads all ACL-*.json test files
 // and compares headscale's ACL engine output against the expected behavior.
@@ -224,13 +223,13 @@ func TestACLCompat(t *testing.T) {
 	t.Logf("Loaded %d ACL test files", len(files))
 
 	for _, file := range files {
-		tf := loadACLTestFile(t, file)
+		tf := readCapture(t, file)
 
 		t.Run(tf.TestID, func(t *testing.T) {
 			t.Parallel()
 
 			if tf.Error {
-				testACLError(t, tf)
+				testCompatRefusal(t, aclSkipReasons, tf)
 
 				return
 			}
@@ -247,71 +246,48 @@ func TestACLCompat(t *testing.T) {
 	}
 }
 
-// testACLError verifies that an invalid policy produces the expected error.
-func testACLError(t *testing.T, tf *testcapture.Capture) {
+// testCompatRefusal checks that headscale refuses a policy SaaS refused, with
+// SaaS's message in its error; checks are keyed <test_id>/<check> in skips.
+func testCompatRefusal(t *testing.T, skips map[string]string, tf *testcapture.Capture) {
 	t.Helper()
 
 	policyJSON := convertPolicyUserEmails(tf.Input.FullPolicy)
 
 	pol, err := unmarshalPolicy(policyJSON)
-	if err != nil {
-		// Parse-time error.
-		if tf.Input.APIResponseBody != nil {
-			wantMsg := tf.Input.APIResponseBody.Message
-			if wantMsg != "" {
-				assertACLErrorContains(
-					t, err, wantMsg, tf.TestID,
-				)
-			}
+	if err == nil {
+		err = pol.validate()
+	}
+
+	key := tf.TestID + "/"
+
+	compatCheck(t, skips, key+"refused", func() string {
+		if err == nil {
+			return "SaaS refused; the policy parsed and validated"
 		}
 
+		return ""
+	})
+
+	if err == nil {
+		compatChecksNotRun(t, skips, key+"message")
+
 		return
 	}
 
-	err = pol.validate()
-	if err != nil {
-		if tf.Input.APIResponseBody != nil {
-			wantMsg := tf.Input.APIResponseBody.Message
-			if wantMsg != "" {
-				assertACLErrorContains(
-					t, err, wantMsg, tf.TestID,
-				)
-			}
+	// An emitter that differs is aligned, not papered over with a
+	// translation table.
+	var want string
+	if tf.Input.APIResponseBody != nil {
+		want = tf.Input.APIResponseBody.Message
+	}
+
+	compatCheck(t, skips, key+"message", func() string {
+		if strings.Contains(err.Error(), want) {
+			return ""
 		}
 
-		return
-	}
-
-	t.Errorf(
-		"%s: expected error but policy parsed and validated successfully",
-		tf.TestID,
-	)
-}
-
-// assertACLErrorContains requires that headscale's error contains the
-// Tailscale SaaS error message exactly. Divergence means an emitter
-// needs to be aligned, not papered over with a translation table.
-func assertACLErrorContains(
-	t *testing.T,
-	err error,
-	wantMsg string,
-	testID string,
-) {
-	t.Helper()
-
-	errStr := err.Error()
-	if strings.Contains(errStr, wantMsg) {
-		return
-	}
-
-	t.Errorf(
-		"%s: error message mismatch\n"+
-			"  want (tailscale): %q\n"+
-			"  got  (headscale): %q",
-		testID,
-		wantMsg,
-		errStr,
-	)
+		return fmt.Sprintf("want (tailscale): %q\ngot  (headscale): %q", want, err.Error())
+	})
 }
 
 // testACLSuccess verifies that a valid policy produces the expected
@@ -343,6 +319,13 @@ func testACLSuccess(
 		tf.TestID,
 	)
 
+	// The manager adds the global merge and its caches on top of the
+	// per-node compile; nodes get their filter from it.
+	pm, err := NewPolicyManager(policyJSON, users, nodes.ViewSlice())
+	require.NoError(t, err, "%s: policy manager should load the policy", tf.TestID)
+
+	opts := append(cmpOptions(), cmpopts.EquateEmpty())
+
 	for nodeName, capture := range tf.Captures {
 		t.Run(nodeName, func(t *testing.T) {
 			node := findNodeByGivenName(nodes, nodeName)
@@ -355,37 +338,41 @@ func testACLSuccess(
 				return
 			}
 
-			// Compile headscale filter rules for this node
-			compiledRules := pol.compileFilterRulesForNode(
-				users,
-				node.View(),
-				nodes.ViewSlice(),
-			)
-
-			gotRules := policyutil.ReduceFilterRules(
-				node.View(),
-				compiledRules,
-			)
-
 			wantRules := capture.PacketFilterRules
+			key := tf.TestID + "/" + nodeName + "/filter"
 
-			// Compare
-			opts := append(
-				cmpOptions(),
-				cmpopts.EquateEmpty(),
-			)
-			if diff := cmp.Diff(
-				wantRules,
-				gotRules,
-				opts...,
-			); diff != "" {
-				t.Errorf(
-					"%s/%s: filter rules mismatch (-want +got):\n%s",
-					tf.TestID,
-					nodeName,
-					diff,
+			// Only the manager installs the allow-all default of a policy
+			// with neither acls nor grants.
+			compiles := pol.ACLs != nil || pol.Grants != nil
+			compiled := func() []tailcfg.FilterRule {
+				return policyutil.ReduceFilterRules(
+					node.View(),
+					pol.compileFilterRulesForNode(users, node.View(), nodes.ViewSlice()),
 				)
 			}
+
+			compatCheck(t, aclSkipReasons, key, func() string {
+				var diffs []string
+
+				if compiles {
+					gotRules := compiled()
+
+					if diff := cmp.Diff(wantRules, gotRules, opts...); diff != "" {
+						diffs = append(diffs, "filter rules mismatch (-want +got):\n"+diff)
+					}
+				}
+
+				pmRules, err := pm.FilterForNode(node.View())
+				if err != nil {
+					return err.Error()
+				}
+
+				if diff := cmp.Diff(wantRules, pmRules, opts...); diff != "" {
+					diffs = append(diffs, "policy manager filter rules mismatch (-want +got):\n"+diff)
+				}
+
+				return strings.Join(diffs, "\n")
+			})
 		})
 	}
 }

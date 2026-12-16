@@ -15,13 +15,13 @@ const (
 	NodeID             = "node.id"
 	NodeName           = "node.name"
 	NodeKey            = "node.key"
-	NodeKeyExisting    = "node.key.existing"
-	NodeKeyRequest     = "node.key.request"
 	NodeTags           = "node.tags"
 	NodeIsTagged       = "node.is_tagged"
 	NodeOnline         = "node.online"
 	NodeExpired        = "node.expired"
 	NodeHostname       = "node.hostname"
+	NodeApproved       = "node.approved"
+	NodeProfiles       = "node.profiles"
 	ExistingNodeName   = "existing.node.name"
 	ExistingNodeID     = "existing.node.id"
 	CurrentHostname    = "current_hostname"
@@ -55,29 +55,29 @@ const (
 
 // User fields.
 const (
-	UserID       = "user.id"
-	UserName     = "user.name"
-	UserDisplay  = "user.display"
-	UserProvider = "user.provider"
-	UserCount    = "user.count"
-	OldUser      = "old.user"
-	NewUser      = "new.user"
+	UserID           = "user.id"
+	UserName         = "user.name"
+	UserDisplay      = "user.display"
+	UserProvider     = "user.provider"
+	UserCount        = "user.count"
+	UserNodeCount    = "user.node_count"
+	UserAuthKeyCount = "user.auth_key_count"
+	UserAPIKeyCount  = "user.api_key_count" //nolint:gosec // a log field name
+	OldUser          = "old.user"
+	NewUser          = "new.user"
 )
 
 // PreAuthKey fields.
 const (
-	PAKID           = "pak.id"
-	PAKPrefix       = "pak.prefix"
-	PAKTags         = "pak.tags"
-	PAKReusable     = "pak.reusable"
-	PAKEphemeral    = "pak.ephemeral"
-	PAKUsed         = "pak.used"
-	PAKIsTagged     = "pak.is_tagged"
-	PAKExpiration   = "pak.expiration"
-	AuthKeyID       = "authkey.id"
-	AuthKeyUsed     = "authkey.used"
-	AuthKeyExpired  = "authkey.expired"
-	AuthKeyReusable = "authkey.reusable"
+	PAKID         = "pak.id"
+	PAKPrefix     = "pak.prefix"
+	PAKTags       = "pak.tags"
+	PAKReusable   = "pak.reusable"
+	PAKEphemeral  = "pak.ephemeral"
+	PAKUsed       = "pak.used"
+	PAKIsTagged   = "pak.is_tagged"
+	PAKExpiration = "pak.expiration"
+	AuthKeyID     = "authkey.id"
 )
 
 // APIKey fields.
@@ -91,14 +91,11 @@ const (
 // Route fields.
 const (
 	RoutesAnnounced    = "routes.announced"
-	RoutesApproved     = "routes.approved"
 	RoutesApprovedOld  = "routes.approved.old"
 	RoutesApprovedNew  = "routes.approved.new"
 	OldAnnouncedRoutes = "oldAnnouncedRoutes"
 	NewAnnouncedRoutes = "newAnnouncedRoutes"
 	ApprovedRoutes     = "approvedRoutes"
-	OldApprovedRoutes  = "oldApprovedRoutes"
-	NewApprovedRoutes  = "newApprovedRoutes"
 	AutoApprovedRoutes = "autoApprovedRoutes"
 	AllApprovedRoutes  = "allApprovedRoutes"
 	RouteChanged       = "routeChanged"
@@ -114,6 +111,8 @@ const (
 	Version        = "version"
 	StatusCode     = "status_code"
 	RegistrationID = "registration_id"
+	LocalUser      = "local_user"
+	RequestID      = "request_id"
 )
 
 // Network fields.
@@ -144,6 +143,7 @@ const (
 	AutoApproveHashNew = "autoApprove.hash.new"
 	ExitSetHashOld     = "exitSet.hash.old"
 	ExitSetHashNew     = "exitSet.hash.new"
+	NodeAttrs          = "nodeAttrs"
 )
 
 // Connection/Channel fields.
@@ -207,5 +207,4 @@ const (
 	DebugDumpConfig            = "HEADSCALE_DEBUG_DUMP_CONFIG"
 	DebugHighCardinalityMetric = "HEADSCALE_DEBUG_HIGH_CARDINALITY_METRICS"
 	DebugProfilingEnabled      = "HEADSCALE_DEBUG_PROFILING_ENABLED"
-	DebugTailSQLEnabled        = "HEADSCALE_DEBUG_TAILSQL_ENABLED"
 )

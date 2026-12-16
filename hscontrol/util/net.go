@@ -8,6 +8,7 @@ import (
 
 	"go4.org/netipx"
 	"tailscale.com/net/tsaddr"
+	"tailscale.com/types/views"
 )
 
 // SocketDialer dials a local unix-domain socket, letting the HTTP CLI client
@@ -19,8 +20,12 @@ func SocketDialer(ctx context.Context, addr string) (net.Conn, error) {
 }
 
 func PrefixesToString(prefixes []netip.Prefix) []string {
-	ret := make([]string, 0, len(prefixes))
-	for _, prefix := range prefixes {
+	return PrefixViewToString(views.SliceOf(prefixes))
+}
+
+func PrefixViewToString(prefixes views.Slice[netip.Prefix]) []string {
+	ret := make([]string, 0, prefixes.Len())
+	for _, prefix := range prefixes.All() {
 		ret = append(ret, prefix.String())
 	}
 
@@ -62,6 +67,12 @@ var TheInternet = sync.OnceValue(func() *netipx.IPSet {
 
 	return theInternetSet
 })
+
+// HasInternetDestination reports whether set contains any address in [TheInternet].
+// Exit routes provide a path; packet filters still restrict the permitted traffic.
+func HasInternetDestination(set *netipx.IPSet) bool {
+	return set.Overlaps(TheInternet())
+}
 
 // IPSetSubsetOf reports whether every prefix of candidate is contained in
 // container. A nil candidate or container returns false.

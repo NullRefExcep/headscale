@@ -50,15 +50,15 @@ type result struct {
 }
 
 // allAreas is the running order. Regeneration comes last because it consumes
-// what everything before it settled: the toolchain from the lock, the module
-// versions, and the generator pin from the Makefile.
+// what everything before it settled: the toolchain from the lock and the module
+// versions, the generators' own among them.
 func allAreas() []area {
 	areas := []area{
 		{
 			Name:    "flake",
 			Apply:   applyFlake,
 			Gate:    gateFlake,
-			Message: func(c change) string { return "flake.lock: update " + c.Summary },
+			Message: func(c change) string { return "tack: update " + c.Summary },
 		},
 	}
 
@@ -82,11 +82,12 @@ func allAreas() []area {
 		},
 	)
 	areas = append(areas, imageAreas()...)
+	areas = append(areas, androidAreas()...)
 	areas = append(areas, actionAreas()...)
 
 	areas = append(areas, area{
 		Name:    "generate",
-		Needs:   []string{"gomod", "tools:oapi-codegen"},
+		Needs:   []string{"gomod"},
 		Apply:   applyGenerate,
 		Gate:    gateGenerate,
 		Message: func(change) string { return "all: regenerate generated files" },

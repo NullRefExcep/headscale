@@ -20,13 +20,20 @@ adoolaard
 adriangoransson
 aluxima
 alynxzhou
+andrew-kurin
+andrewyager
 apollo13
 aradng
 arcticlampyrid
+arkie arkie
 arpitjain099
+azrikahar
+barnes-c
 bobelev
+c4software
 chibanglw
 christian-heusel
+cjstate
 ckiee
 codethief
 cure
@@ -34,6 +41,7 @@ dmeremyanin
 dotlambda
 dotwee
 dragetd
+ducnhan123-co
 e-zk
 edvardvb
 enoperm
@@ -48,6 +56,7 @@ griffer
 grigoriymikhalkin
 gymnae
 huskyii
+idefixcert
 igorbernstein
 igrikus
 impostorkeanu
@@ -60,11 +69,13 @@ jdewinne
 joachimtingvold
 jonathanspw
 joscdk joscdk
+joshuacox joshuacox
 juanfont
 kazauwa
 korfuri
 kradalby
 larrasket
+lingyicute
 linsomniac
 lukas-runge
 lyc8503
@@ -76,6 +87,7 @@ maxpain
 mevansam
 michaelgooden
 mike-lloyd03
+mineiwik mineiwik
 motiejus
 mpldr
 msfpablo
@@ -92,6 +104,7 @@ oplik0
 orhideous
 pallabpain
 pauloluna
+pedrompcaetano
 philippderdiedas
 polsaker
 powershellscripter
@@ -108,9 +121,11 @@ reynico
 riezebos
 samson4649
 sebtardif
+serhii-matsyshyn
 sfllaw
 shurshun
 slackingveteran
+soymgomez soymgomez
 spymobilfon
 stavros-k
 stblassitude
