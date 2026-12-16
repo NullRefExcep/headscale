@@ -3,11 +3,16 @@ package types
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"strconv"
 	"testing"
+	"unicode"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"pgregory.net/rapid"
 )
 
 func TestUnmarshallOIDCClaims(t *testing.T) {
@@ -551,4 +556,192 @@ func TestOIDCClaimsJSONToUser(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOIDCClaimsIdentifierKeepsSubject(t *testing.T) {
+	kept := []string{
+		"c8872e9e-9a4f-4b8f-b111-c6191595d450",
+		"1234567890", "0123456789abcdef", "ab_C-dEF0123",
+		"ab/cd+ef==", "auth0|12345", "google-oauth2|12345",
+		"samlp|connection|alice@example.com", "f:realm:alice",
+		"alice@example.com", "\u7528\u6237", "alice smith", ".", "..",
+	}
+	refused := []string{
+		"", "/alice", "alice/", "alice//smith", " alice", "alice ",
+		"alice/ smith", "alice /smith", "alice#", "alice?x", "alice%23",
+		"alice%3Fx", "alice%2F", "alice%252F", "alice%20", "alice%2520",
+		"alice%zz", "a\x01b", "a\nb", "a\tb",
+	}
+
+	for _, issuer := range []string{
+		"https://sso.example.com",
+		"https://sso.example.com/realm/",
+		"https://login.microsoftonline.com/tenant/v2.0",
+	} {
+		t.Run(issuer, func(t *testing.T) {
+			identifiers := make(map[string]string)
+
+			for _, subject := range kept {
+				claims := OIDCClaims{Iss: issuer, Sub: subject}
+				assert.True(t, claims.IdentifierKeepsSubject(), "subject %q", subject)
+				identifier := claims.Identifier()
+				assert.NotContains(t, identifiers, identifier, "subject %q", subject)
+				identifiers[identifier] = subject
+			}
+
+			for _, subject := range refused {
+				claims := OIDCClaims{Iss: issuer, Sub: subject}
+				assert.False(t, claims.IdentifierKeepsSubject(), "subject %q", subject)
+			}
+		})
+	}
+}
+
+func TestFromClaimReplacesEmail(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		email    string
+		verified FlexibleBoolean
+		required bool
+		want     string
+	}{
+		{"verified", "current@example.com", true, true, "current@example.com"},
+		{"unverified", "current@example.com", false, true, ""},
+		{"absent", "", false, true, ""},
+		{"malformed", "not-an-address", true, true, ""},
+		{"verification optional", "current@example.com", false, false, "current@example.com"},
+		{"optional but absent", "", false, false, ""},
+		{"optional but malformed", "not-an-address", false, false, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			user := User{Name: "alice", Email: "previous@example.com"}
+			user.FromClaim(&OIDCClaims{
+				Iss: "https://idp.example.com", Sub: "alice",
+				Email: tt.email, EmailVerified: tt.verified,
+			}, tt.required)
+			assert.Equal(t, tt.want, user.Email)
+			assert.Equal(t, "alice", user.Name)
+		})
+	}
+}
+
+func TestValidateEmail(t *testing.T) {
+	for _, ok := range []string{"", "dave@example.com", "a.b+c@sub.example.org"} {
+		require.NoError(t, ValidateEmail(ok), ok)
+	}
+
+	for _, bad := range []string{"dave", "@example.com", "Dave <dave@example.com>", "dave@example.com (work)", " dave@example.com", "a@b@c"} {
+		assert.ErrorIs(t, ValidateEmail(bad), ErrUserEmailInvalid, bad)
+	}
+}
+
+func TestValidateProfilePicURL(t *testing.T) {
+	for _, ok := range []string{"", "https://example.com/a.png", "http://example.com:8080/a?b=c", "HTTPS://example.com/a.png", "http://192.0.2.1/a.png", "http://[2001:db8::1]/a.png"} {
+		require.NoError(t, ValidateProfilePicURL(ok), ok)
+	}
+
+	for _, bad := range []string{
+		"javascript:alert(1)", "/a.png", "a.png", "//example.com/a.png", "ftp://example.com/a.png",
+		"data:image/png;base64,AAAA", "https://", "https:///a.png", "https://exa\nmple.com/",
+		"https://user:pass@example.com/a.png", "https://user@example.com/a.png", "https://:443/a.png",
+	} {
+		assert.ErrorIs(t, ValidateProfilePicURL(bad), ErrUserProfilePicURLInvalid, bad)
+	}
+}
+
+func TestValidateUserText(t *testing.T) {
+	for _, ok := range []string{"", "Alice A.", "Åse Ødegård", "Ελένη", "Ирина"} {
+		require.NoError(t, ValidateUserText(ok), ok)
+	}
+
+	for _, bad := range []string{"a\x00b", "\x1b]0;pwn\x07", "a\nb", "a\x7fb", "a\u0085b", "evil\u202egnp.exe", "a\u202ab", "a\u2066b", "a\u2069b"} {
+		assert.ErrorIs(t, ValidateUserText(bad), ErrUserTextInvalid, bad)
+	}
+}
+
+// TestValidateUsername judges initials and length by rune, not byte. An ASCII
+// digit may lead a name (#3835); other digits and symbols may not.
+func TestValidateUsername(t *testing.T) {
+	for _, tt := range []struct {
+		name, username string
+		want           error
+	}{
+		{"ascii", "ab", nil},
+		{"latin initial", "øyvind", nil},
+		{"hebrew initial", "אב", nil},
+		{"empty", "", ErrUsernameTooShort},
+		{"one ascii letter", "a", ErrUsernameTooShort},
+		{"one letter outside ascii", "Å", ErrUsernameTooShort},
+		{"ascii digit initial", "0x", nil},
+		{"issue 3835", "81reap", nil},
+		{"only digits", "81", nil},
+		{"arabic-indic digit initial", "٠x", ErrUsernameMustStartLetterOrDigit},
+		{"hyphen initial", "-a", ErrUsernameMustStartLetterOrDigit},
+		{"dot initial", ".a", ErrUsernameMustStartLetterOrDigit},
+		{"underscore initial", "_a", ErrUsernameMustStartLetterOrDigit},
+		{"at initial", "@a", ErrUsernameMustStartLetterOrDigit},
+		{"two at signs", "a@b@c", ErrUsernameTooManyAt},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.ErrorIs(t, ValidateUsername(tt.username), tt.want)
+		})
+	}
+}
+
+// letter draws a letter of any script; the seeds cover each UTF-8 width.
+func letter() *rapid.Generator[rune] {
+	return rapid.RuneFrom([]rune("aÅש李𐐀"), unicode.Letter) //nolint:gosmopolitan
+}
+
+// TestRapidUsernameLetters: letters of any script make a name from two of
+// them on; one is too short, however many bytes it takes.
+func TestRapidUsernameLetters(t *testing.T) {
+	for _, size := range []int{1, 2, 4} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			rapid.Check(t, func(rt *rapid.T) {
+				name := string(rapid.SliceOfN(letter(), size, size).Draw(rt, "letters"))
+
+				err := ValidateUsername(name)
+				rt.Logf("name %q: %v", name, err)
+
+				if size == 1 && !errors.Is(err, ErrUsernameTooShort) {
+					rt.Fatal("one letter is not too short")
+				}
+
+				if size > 1 && err != nil {
+					rt.Fatal("letters are refused")
+				}
+			})
+		})
+	}
+}
+
+// TestRapidUsernameDigits: a decimal digit of any script may follow the
+// initial letter; only 0-9 may be the initial.
+func TestRapidUsernameDigits(t *testing.T) {
+	digit := rapid.RuneFrom([]rune("0٠"), unicode.Nd)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		initial := string(letter().Draw(rt, "letter"))
+		lead := digit.Draw(rt, "leading digit")
+		digits := string(rapid.SliceOfN(digit, 1, 8).Draw(rt, "decimal digits"))
+
+		err := ValidateUsername(string(lead) + initial)
+		rt.Logf("digit first %q: %v", string(lead)+initial, err)
+
+		if ascii := lead >= '0' && lead <= '9'; ascii != (err == nil) {
+			rt.Fatalf("digit first: want accepted=%v, got %v", ascii, err)
+		}
+
+		if err != nil && !errors.Is(err, ErrUsernameMustStartLetterOrDigit) {
+			rt.Fatalf("digit first refused for another reason: %v", err)
+		}
+
+		err = ValidateUsername(initial + digits)
+		rt.Logf("letter first %q: %v", initial+digits, err)
+
+		if err != nil {
+			rt.Fatal("digits after a letter are refused")
+		}
+	})
 }

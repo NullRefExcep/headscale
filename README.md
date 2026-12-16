@@ -6,13 +6,13 @@ An open source, self-hosted implementation of the Tailscale control server.
 
 Join our [Discord server](https://discord.gg/c84AZQhmpx) for a chat.
 
-**Note:** Always select the same GitHub tag as the released version you use
-to ensure you have the correct example configuration. The `main` branch might
-contain unreleased changes. The documentation is available for stable and
+**Note:** Use `headscale generate config` to print the example configuration of the
+version you have installed. The documentation is available for stable and
 development versions:
 
 - [Documentation for the stable version](https://headscale.net/stable/)
-- [Documentation for the development version](https://headscale.net/development/)
+- [Documentation for the development version](https://headscale.net/development/),
+  which follows the `main` branch and might describe unreleased changes
 
 ## What is Tailscale
 
@@ -107,8 +107,9 @@ To ensure we have some consistency with a growing number of contributions,
 this project has adopted linting and style/formatting rules:
 
 The **Go** code is linted with [`golangci-lint`](https://golangci-lint.run) and
-formatted with [`golines`](https://github.com/segmentio/golines) (width 88) and
-[`gofumpt`](https://github.com/mvdan/gofumpt).
+formatted with the `golangci-lint` formatters
+([`gofumpt`](https://github.com/mvdan/gofumpt), `gci`, `goimports`, and
+`golines` at width 88 in the packages `.golangci.yaml` names).
 Please configure your editor to run the tools while developing and make sure to
 run `make lint` and `make fmt` before committing any code.
 

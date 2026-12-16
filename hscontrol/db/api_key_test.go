@@ -13,7 +13,7 @@ import (
 )
 
 func TestCreateAPIKey(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	apiKeyStr, apiKey, err := db.CreateAPIKey(nil)
@@ -34,7 +34,7 @@ func TestCreateAPIKey(t *testing.T) {
 }
 
 func TestAPIKeyDoesNotExist(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	key, err := db.GetAPIKey("does-not-exist")
@@ -43,7 +43,7 @@ func TestAPIKeyDoesNotExist(t *testing.T) {
 }
 
 func TestValidateAPIKeyOk(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	nowPlus2 := time.Now().Add(2 * time.Hour)
@@ -54,10 +54,17 @@ func TestValidateAPIKeyOk(t *testing.T) {
 	valid, err := db.ValidateAPIKey(apiKeyStr)
 	require.NoError(t, err)
 	assert.True(t, valid)
+
+	// The prefix must start the key, not merely appear in it.
+	for _, s := range []string{"x" + apiKeyStr, " " + apiKeyStr} {
+		valid, err := db.ValidateAPIKey(s)
+		require.Error(t, err, "%q", s)
+		assert.False(t, valid, "%q", s)
+	}
 }
 
 func TestValidateAPIKeyNotOk(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	nowMinus2 := time.Now().Add(time.Duration(-2) * time.Hour)
@@ -88,7 +95,7 @@ func TestValidateAPIKeyNotOk(t *testing.T) {
 }
 
 func TestExpireAPIKey(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	nowPlus2 := time.Now().Add(2 * time.Hour)
@@ -251,7 +258,7 @@ func TestAPIKeyWithPrefix(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			require.NoError(t, err)
 
 			tt.test(t, db)
@@ -260,7 +267,7 @@ func TestAPIKeyWithPrefix(t *testing.T) {
 }
 
 func TestGetAPIKeyByID(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	// Create an API key
@@ -277,7 +284,7 @@ func TestGetAPIKeyByID(t *testing.T) {
 }
 
 func TestGetAPIKeyByIDNotFound(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	// Try to get a non-existent key by ID
@@ -292,7 +299,7 @@ func TestGetAPIKeyByIDNotFound(t *testing.T) {
 //
 // TODO(kradalby): remove in 0.32 with bcrypt/Argon2id support.
 func TestAPIKeyLazyRehashesBcrypt(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	prefix := "abcdefghijkl"
@@ -325,7 +332,7 @@ func TestAPIKeyLazyRehashesBcrypt(t *testing.T) {
 // TestCredentialKindsAreIsolated asserts that ids and identifiers, which now
 // share one table, never let an operation or secret of one kind reach another.
 func TestCredentialKindsAreIsolated(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	apiKeyStr, apiKey, err := db.CreateAPIKey(nil)
@@ -343,7 +350,6 @@ func TestCredentialKindsAreIsolated(t *testing.T) {
 
 	_, err = db.GetPreAuthKeyByID(apiKey.ID)
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
-	require.ErrorIs(t, db.SetPreAuthKeyDescription(apiKey.ID, "x"), ErrPreAuthKeyNotFound)
 
 	// Both rows survived the cross-kind attempts.
 	_, err = db.GetPreAuthKeyByID(pakNew.ID)
@@ -360,4 +366,201 @@ func TestCredentialKindsAreIsolated(t *testing.T) {
 	_, pakRest, _ := strings.Cut(pakNew.Key, authKeyPrefix)
 	_, err = db.AuthenticateAPIKey(apiKeyPrefix + pakRest)
 	require.ErrorIs(t, err, ErrAPIKeyNotFound)
+}
+
+// TestAPIKeyLastSeen: a use is recorded, in UTC to the microsecond, and at
+// most once in apiKeyLastSeenEvery, so a busy key does not write each
+// request. A refused key records nothing.
+func TestAPIKeyLastSeen(t *testing.T) {
+	db, err := newSQLiteTestDB(t)
+	require.NoError(t, err)
+
+	secret, key, err := db.CreateAPIKey(nil)
+	require.NoError(t, err)
+
+	seen := func() *time.Time {
+		c, err := db.GetAPIKeyCredential(key.ID)
+		require.NoError(t, err)
+
+		return c.LastSeen
+	}
+
+	setSeen := func(at time.Time) {
+		require.NoError(t, db.DB.Model(&types.Credential{}).Where("id = ?", key.ID).Update("last_seen", at).Error)
+	}
+
+	require.Nil(t, seen(), "never used")
+
+	before := time.Now()
+	_, err = db.AuthenticateAPIKey(secret)
+	require.NoError(t, err)
+
+	first := seen()
+	require.NotNil(t, first)
+	require.False(t, first.Before(before.Truncate(time.Microsecond)))
+	require.Zero(t, first.Nanosecond()%int(time.Microsecond))
+
+	recent := time.Now().Add(-apiKeyLastSeenEvery / 2).UTC().Truncate(time.Microsecond)
+	setSeen(recent)
+
+	ok, err := db.ValidateAPIKey(secret)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, recent.Equal(*seen()), "a use within the interval writes nothing")
+
+	setSeen(time.Now().Add(-2 * apiKeyLastSeenEvery).UTC())
+
+	_, err = db.AuthenticateAPIKey(secret)
+	require.NoError(t, err)
+	require.True(t, seen().After(recent), "an older use is written again")
+
+	stale := time.Now().Add(-2 * apiKeyLastSeenEvery).UTC().Truncate(time.Microsecond)
+	setSeen(stale)
+	require.NoError(t, db.RevokeAPIKey(key.ID))
+
+	_, err = db.AuthenticateAPIKey(secret)
+	require.ErrorIs(t, err, ErrAPIKeyRevoked)
+	require.True(t, stale.Equal(*seen()), "a refused key is not a use")
+}
+
+// TestAPIKeyLastSeenFromTheRow: requests that read the key before either
+// records its use decide from the stored last use, not from what they read:
+// a late earlier use does not move it back, and a second use inside the
+// interval writes nothing.
+func TestAPIKeyLastSeenFromTheRow(t *testing.T) {
+	test := func(t *testing.T, db *HSDatabase) {
+		t.Helper()
+
+		_, key, err := db.CreateAPIKey(nil)
+		require.NoError(t, err)
+
+		read := func() *types.Credential {
+			c, err := db.GetAPIKeyCredential(key.ID)
+			require.NoError(t, err)
+
+			return c
+		}
+
+		early, late, again := read(), read(), read()
+
+		t0 := time.Now()
+		later := t0.Add(apiKeyLastSeenEvery / 2)
+
+		require.NoError(t, recordAPIKeyUse(db.DB, late, later))
+		require.NoError(t, recordAPIKeyUse(db.DB, early, t0))
+		require.True(t, later.UTC().Truncate(time.Microsecond).Equal(*read().LastSeen), "a late earlier use moved it back")
+
+		require.NoError(t, recordAPIKeyUse(db.DB, again, later.Add(time.Second)))
+		require.True(t, later.UTC().Truncate(time.Microsecond).Equal(*read().LastSeen), "a second write inside the interval")
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := newSQLiteTestDB(t)
+		require.NoError(t, err)
+		test(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) { test(t, newPostgresTestDB(t)) })
+}
+
+// TestAPIKeyUseWaitsForAnEnd: a revoke or an expiry of a key that has not
+// committed holds the write of the key's use, which then refuses the key: no
+// request comes out of authentication valid after the end answered.
+func TestAPIKeyUseWaitsForAnEnd(t *testing.T) {
+	test := func(t *testing.T, db *HSDatabase) {
+		t.Helper()
+
+		for _, end := range []struct {
+			name string
+			hold func(tx *gorm.DB, id uint64) error
+			want error
+		}{
+			{"revoke", func(tx *gorm.DB, id uint64) error {
+				return revokeCredential(tx, types.CredentialAPIKey, "id = ?", id, ErrAPIKeyNotFound)
+			}, ErrAPIKeyRevoked},
+			{"expire", func(tx *gorm.DB, id uint64) error {
+				return tx.Model(&types.Credential{}).Where("id = ?", id).Update("expiration", time.Now().Add(-time.Second)).Error
+			}, ErrAPIKeyExpired},
+		} {
+			secret, key, err := db.CreateAPIKey(new(time.Now().Add(time.Hour)))
+			require.NoError(t, err)
+
+			err = whileHeld(t, db,
+				func(tx *gorm.DB) error { return end.hold(tx, key.ID) },
+				func() error {
+					_, err := db.AuthenticateAPIKey(secret)
+
+					return err
+				})
+			require.ErrorIs(t, err, end.want, end.name)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := newSQLiteTestDB(t)
+		require.NoError(t, err)
+		test(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) { test(t, newPostgresTestDB(t)) })
+}
+
+// TestCredentialTimesInAnyZone: a key near its expiry authenticates as its
+// instant says, and the removal takes what was revoked before its cutoff,
+// whatever the server's zone and whatever offset a time was stored with.
+// SQLite compares stored times as text, so a time compared in SQL with
+// another offset is off by the difference.
+func TestCredentialTimesInAnyZone(t *testing.T) {
+	zones := map[string]*time.Location{
+		"UTC":   time.UTC,
+		"east":  time.FixedZone("east", 9*60*60),
+		"west":  time.FixedZone("west", -5*60*60),
+		"south": time.FixedZone("south", -(3*60+30)*60),
+	}
+
+	test := func(t *testing.T, db *HSDatabase) {
+		t.Helper()
+
+		local := time.Local //nolint:gosmopolitan // the server's zone is what the test varies
+
+		t.Cleanup(func() { time.Local = local }) //nolint:gosmopolitan // the server's zone is what the test varies
+
+		for serverName, server := range zones {
+			for storedName, stored := range zones {
+				time.Local = server //nolint:gosmopolitan // the server's zone is what the test varies
+				name := "server " + serverName + ", stored " + storedName
+
+				soon, _, err := db.CreateAPIKey(new(time.Now().Add(30 * time.Minute).In(stored)))
+				require.NoError(t, err)
+
+				_, err = db.AuthenticateAPIKey(soon)
+				require.NoError(t, err, "%s: expires in 30 minutes", name)
+
+				gone, _, err := db.CreateAPIKey(new(time.Now().Add(-30 * time.Minute).In(stored)))
+				require.NoError(t, err)
+
+				_, err = db.AuthenticateAPIKey(gone)
+				require.ErrorIs(t, err, ErrAPIKeyExpired, "%s: expired 30 minutes ago", name)
+			}
+
+			time.Local = server //nolint:gosmopolitan // the server's zone is what the test varies
+
+			_, key, err := db.CreateAPIKey(nil)
+			require.NoError(t, err)
+			require.NoError(t, db.RevokeAPIKey(key.ID))
+
+			removed, err := db.DestroyRevokedCredentialsBefore(time.Now().Add(-30 * time.Minute))
+			require.NoError(t, err)
+			require.Zero(t, removed, "server %s: revoked after the cutoff", serverName)
+
+			removed, err = db.DestroyRevokedCredentialsBefore(time.Now().Add(30 * time.Minute))
+			require.NoError(t, err)
+			require.Equal(t, int64(1), removed, "server %s: revoked before the cutoff", serverName)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := newSQLiteTestDB(t)
+		require.NoError(t, err)
+		test(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) { test(t, newPostgresTestDB(t)) })
 }

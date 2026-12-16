@@ -69,6 +69,7 @@ func buildGrantsNodesFromCapture(
 	for _, nodeDef := range tf.Topology.Nodes {
 		node := &types.Node{
 			ID:        types.NodeID(autoID), //nolint:gosec
+			Hostname:  nodeDef.Hostname,
 			GivenName: nodeDef.Hostname,
 			IPv4:      ptrAddr(nodeDef.IPv4),
 			IPv6:      ptrAddr(nodeDef.IPv6),
@@ -128,47 +129,10 @@ func convertPolicyUserEmails(policyJSON string) []byte {
 	return []byte(policyJSON)
 }
 
-// loadGrantTestFile loads and parses a single grant capture HuJSON file.
-func loadGrantTestFile(t *testing.T, path string) *testcapture.Capture {
-	t.Helper()
-
-	c, err := testcapture.Read(path)
-	require.NoError(t, err, "failed to read test file %s", path)
-
-	return c
-}
-
-// Skip categories document WHY tests are expected to differ from Tailscale SaaS.
-// Tests are grouped by root cause.
-//
-//	USER_PASSKEY_WILDCARD - 2 tests: user:*@passkey wildcard pattern not supported
-//
-// Total: 2 tests skipped, ~246 tests expected to pass.
-var grantSkipReasons = map[string]string{
-	// USER_PASSKEY_WILDCARD (2 tests)
-	//
-	// Tailscale SaaS policies can use user:*@passkey as a wildcard matching
-	// all passkey-authenticated users. headscale does not support passkey
-	// authentication and has no equivalent for this wildcard pattern.
-	"grant-k20": "USER_PASSKEY_WILDCARD: src=user:*@passkey not supported in headscale",
-	"grant-k21": "USER_PASSKEY_WILDCARD: dst=user:*@passkey not supported in headscale",
-
-	// SaaS lists contiguous source addresses one by one and writes
-	// autogroup:internet as address ranges; headscale merges sources into
-	// ranges and writes the internet as prefixes. The address sets match;
-	// TestViaGrantMapCompat compares these captures' filters by address.
-	"via-grant-v52": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v53": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v54": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v55": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v56": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v57": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v58": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v59": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v60": "FILTER_ADDRESS_FORM: same addresses, different wire form and rule order",
-	"via-grant-v61": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-	"via-grant-v62": "FILTER_ADDRESS_FORM: same addresses, different wire form",
-}
+// grantSkipReasons lists checks where headscale differs from SaaS, keyed
+// <test_id>[/<node>/<check>]. A listed check that matches fails, so a fix
+// must delete its entry.
+var grantSkipReasons = map[string]string{}
 
 // TestGrantsCompat is a data-driven test that loads all GRANT-*.json
 // test files captured from Tailscale SaaS and compares headscale's grants
@@ -196,7 +160,7 @@ func TestGrantsCompat(t *testing.T) {
 	users := setupGrantsCompatUsers()
 
 	for _, file := range files {
-		tf := loadGrantTestFile(t, file)
+		tf := readCapture(t, file)
 
 		t.Run(tf.TestID, func(t *testing.T) {
 			t.Parallel()
@@ -217,7 +181,7 @@ func TestGrantsCompat(t *testing.T) {
 			policyJSON := convertPolicyUserEmails(tf.Input.FullPolicy)
 
 			if tf.Input.APIResponseCode == 400 || tf.Error {
-				testGrantError(t, policyJSON, tf)
+				testCompatRefusal(t, grantSkipReasons, tf)
 				return
 			}
 
@@ -226,53 +190,67 @@ func TestGrantsCompat(t *testing.T) {
 	}
 }
 
-// testGrantError verifies that an invalid policy produces the expected error.
-func testGrantError(t *testing.T, policyJSON []byte, tf *testcapture.Capture) {
-	t.Helper()
+// TestGrantsCompatPeerCapMap validates the peer-view CapMap against SaaS
+// for grant scenarios, as [TestRoutesCompatPeerCapMap] does for routes:
+// whatever limits suggest-exit-node must keep the default these captures
+// show (issue #3733).
+func TestGrantsCompatPeerCapMap(t *testing.T) {
+	t.Parallel()
 
-	wantMsg := ""
-	if tf.Input.APIResponseBody != nil {
-		wantMsg = tf.Input.APIResponseBody.Message
-	}
+	files, err := filepath.Glob(filepath.Join("testdata", "grant_results", "*-*.hujson"))
+	require.NoError(t, err, "failed to glob test files")
+	require.NotEmpty(t, files)
 
-	pol, err := unmarshalPolicy(policyJSON)
-	if err != nil {
-		// Parse-time error
-		if wantMsg != "" {
-			assertGrantErrorContains(t, err, wantMsg, tf.TestID)
+	users := setupGrantsCompatUsers()
+
+	for _, file := range files {
+		tf := readCapture(t, file)
+		if tf.Input.APIResponseCode == 400 || tf.Error {
+			continue
 		}
 
-		return
+		t.Run(tf.TestID, func(t *testing.T) {
+			t.Parallel()
+
+			nodes := buildGrantsNodesFromCapture(users, tf)
+
+			pm, err := NewPolicyManager(
+				convertPolicyUserEmails(tf.Input.FullPolicy), users, nodes.ViewSlice(),
+			)
+			require.NoError(t, err, "%s: failed to create policy manager", tf.TestID)
+
+			capMaps := pm.NodeCapMaps()
+
+			for viewerName, capture := range tf.Captures {
+				if capture.Netmap == nil {
+					continue
+				}
+
+				for _, nmPeer := range capture.Netmap.Peers {
+					peerName, _, _ := strings.Cut(nmPeer.Name(), ".")
+
+					peer := findGrantsNode(nodes, peerName)
+					if peer == nil {
+						continue
+					}
+
+					got := stripUnmodelledTailnetStateCaps(
+						PeerCapMap(peer.View(), capMaps[peer.ID]),
+					)
+					want := stripUnmodelledTailnetStateCaps(
+						capMapFromView(nmPeer.CapMap()),
+					)
+
+					if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
+						t.Errorf(
+							"%s/%s/peer=%s: Peer.CapMap mismatch (-tailscale +headscale):\n%s",
+							tf.TestID, viewerName, peerName, diff,
+						)
+					}
+				}
+			}
+		})
 	}
-
-	err = pol.validate()
-	if err != nil {
-		// Validation error
-		if wantMsg != "" {
-			assertGrantErrorContains(t, err, wantMsg, tf.TestID)
-		}
-
-		return
-	}
-
-	t.Errorf("%s: expected error (api_response_code=400) but policy parsed and validated successfully; want message: %q",
-		tf.TestID, wantMsg)
-}
-
-// assertGrantErrorContains requires that headscale's error contains
-// the Tailscale SaaS error message exactly. Divergence means an
-// emitter needs to be aligned, not papered over with a translation
-// table.
-func assertGrantErrorContains(t *testing.T, err error, wantMsg string, testID string) {
-	t.Helper()
-
-	errStr := err.Error()
-	if strings.Contains(errStr, wantMsg) {
-		return
-	}
-
-	t.Errorf("%s: error message mismatch\n  tailscale wants: %q\n  headscale got:   %q",
-		testID, wantMsg, errStr)
 }
 
 // testGrantSuccess verifies that a valid policy produces the expected
@@ -292,37 +270,46 @@ func testGrantSuccess(
 	err = pol.validate()
 	require.NoError(t, err, "%s: policy should validate successfully", tf.TestID)
 
+	// The manager adds the global merge and its caches on top of the
+	// per-node compile; nodes get their filter from it.
+	pm, err := NewPolicyManager(policyJSON, users, nodes.ViewSlice())
+	require.NoError(t, err, "%s: policy manager should load the policy", tf.TestID)
+
+	// EquateEmpty treats nil and empty slices as equal since Tailscale's
+	// JSON null -> nil, headscale may return empty slice.
+	opts := append(cmpOptions(), cmpopts.EquateEmpty())
+
 	for nodeName, capture := range tf.Captures {
 		t.Run(nodeName, func(t *testing.T) {
 			node := findGrantsNode(nodes, nodeName)
 			require.NotNilf(t, node,
 				"golden node %s not found in test setup", nodeName)
 
-			// Compile headscale filter rules for this node
-			gotRules := pol.compileFilterRulesForNode(
-				users,
-				node.View(),
-				nodes.ViewSlice(),
-			)
-
-			gotRules = policyutil.ReduceFilterRules(node.View(), gotRules)
-
 			wantRules := capture.PacketFilterRules
 
-			// Compare headscale output against Tailscale expected output.
-			// The diff labels show (-tailscale +headscale) to make clear
-			// which side produced which output.
-			// EquateEmpty treats nil and empty slices as equal since
-			// Tailscale's JSON null -> nil, headscale may return empty slice.
-			opts := append(cmpOptions(), cmpopts.EquateEmpty())
-			if diff := cmp.Diff(wantRules, gotRules, opts...); diff != "" {
-				t.Errorf(
-					"%s/%s: filter rules mismatch (-tailscale +headscale):\n%s",
-					tf.TestID,
-					nodeName,
-					diff,
+			compatCheck(t, grantSkipReasons, tf.TestID+"/"+nodeName+"/filter", func() string {
+				gotRules := policyutil.ReduceFilterRules(
+					node.View(),
+					pol.compileFilterRulesForNode(users, node.View(), nodes.ViewSlice()),
 				)
-			}
+
+				pmRules, err := pm.FilterForNode(node.View())
+				if err != nil {
+					return err.Error()
+				}
+
+				var diffs []string
+
+				if diff := cmp.Diff(wantRules, gotRules, opts...); diff != "" {
+					diffs = append(diffs, "filter rules mismatch (-tailscale +headscale):\n"+diff)
+				}
+
+				if diff := cmp.Diff(wantRules, pmRules, opts...); diff != "" {
+					diffs = append(diffs, "policy manager filter rules mismatch (-tailscale +headscale):\n"+diff)
+				}
+
+				return strings.Join(diffs, "\n")
+			})
 		})
 	}
 }

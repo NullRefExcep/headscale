@@ -1,3 +1,5 @@
+// TODO(0.33): remove with /api/v1.
+
 package apiv1
 
 import (
@@ -9,9 +11,7 @@ import (
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
-	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/juanfont/headscale/hscontrol/util"
 )
 
 func init() {
@@ -26,9 +26,11 @@ type PolicyRequestBody struct {
 
 // PolicyResponseBody is the v1.GetPolicyResponse/SetPolicyResponse body. Fields
 // carry no omitempty so zero values are emitted (EmitUnpopulated parity).
+// UpdatedAt is null in file mode, as 0.29 sent it; web UIs read null as a
+// policy they cannot edit.
 type PolicyResponseBody struct {
-	Policy    string    `json:"policy"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	Policy    string     `json:"policy"`
+	UpdatedAt *time.Time `json:"updatedAt" nullable:"true"`
 }
 
 type (
@@ -44,8 +46,9 @@ type (
 		Body PolicyResponseBody
 	}
 
+	// The gateway read a request without a body as an empty one.
 	checkPolicyInput struct {
-		Body PolicyRequestBody
+		Body *PolicyRequestBody `required:"false"`
 	}
 	checkPolicyOutput struct {
 		Body struct{}
@@ -70,11 +73,11 @@ func registerPolicy(api huma.API, b Backend) {
 
 			out := &getPolicyOutput{}
 			out.Body.Policy = p.Data
-			out.Body.UpdatedAt = p.UpdatedAt
+			out.Body.UpdatedAt = &p.UpdatedAt
 
 			return out, nil
 		case types.PolicyModeFile:
-			absPath := util.AbsolutePathFromConfigPath(b.Cfg.Policy.Path)
+			absPath := b.Cfg.AbsPath(b.Cfg.Policy.Path)
 
 			f, err := os.Open(absPath)
 			if err != nil {
@@ -116,42 +119,16 @@ func registerPolicy(api huma.API, b Backend) {
 			)
 		}
 
-		p := in.Body.Policy
-
-		// Reject policy that would fail when building a map response. SSH rule
-		// validation needs a node, so a server with no nodes can't catch every
-		// case here.
-		nodes := b.State.ListNodes()
-
-		_, err := b.State.SetPolicy([]byte(p))
-		if err != nil {
-			return nil, huma.Error400BadRequest("setting policy", err)
-		}
-
-		if nodes.Len() > 0 {
-			_, err = b.State.SSHPolicy(nodes.At(0))
-			if err != nil {
-				return nil, huma.Error400BadRequest("verifying SSH rules", err)
-			}
-		}
-
-		updated, err := b.State.SetPolicyInDB(p)
-		if err != nil {
-			return nil, huma.Error500InternalServerError("setting policy", err)
-		}
-
-		// Reload even when content is unchanged: routes manually disabled before
-		// may now qualify for auto-approval, so they must be re-evaluated.
-		cs, err := b.State.ReloadPolicy()
+		updated, cs, err := b.State.UpdatePolicyIf(ctx, []byte(in.Body.Policy), nil)
 		b.Change(cs...)
 
 		if err != nil {
-			return nil, huma.Error500InternalServerError("reloading policy", err)
+			return nil, mapError("setting policy", err)
 		}
 
 		out := &setPolicyOutput{}
 		out.Body.Policy = updated.Data
-		out.Body.UpdatedAt = updated.UpdatedAt
+		out.Body.UpdatedAt = &updated.UpdatedAt
 
 		return out, nil
 	})
@@ -165,23 +142,14 @@ func registerPolicy(api huma.API, b Backend) {
 		Tags:        []string{"Policy"},
 		Security:    bearerAuth,
 	}, func(ctx context.Context, in *checkPolicyInput) (*checkPolicyOutput, error) {
-		polB := []byte(in.Body.Policy)
-
-		users, err := b.State.ListAllUsers()
-		if err != nil {
-			return nil, huma.Error500InternalServerError("loading users", err)
+		// 0.29 passed an empty policy; only a write must refuse one.
+		if in.Body == nil || in.Body.Policy == "" {
+			return &checkPolicyOutput{}, nil
 		}
 
-		nodes := b.State.ListNodes()
-
-		pm, err := policyv2.NewPolicyManager(polB, users, nodes)
+		err := b.State.ValidatePolicy(ctx, []byte(in.Body.Policy))
 		if err != nil {
-			return nil, huma.Error400BadRequest(err.Error(), err)
-		}
-
-		_, err = pm.SetPolicy(polB)
-		if err != nil {
-			return nil, huma.Error400BadRequest(err.Error(), err)
+			return nil, mapError(err.Error(), err)
 		}
 
 		return &checkPolicyOutput{}, nil

@@ -21,10 +21,11 @@ import (
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/types/views"
 )
 
 func TestGetNode(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("test")
@@ -40,7 +41,7 @@ func TestGetNode(t *testing.T) {
 }
 
 func TestGetNodeByID(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("test")
@@ -56,7 +57,7 @@ func TestGetNodeByID(t *testing.T) {
 }
 
 func TestHardDeleteNode(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("test")
@@ -67,10 +68,12 @@ func TestHardDeleteNode(t *testing.T) {
 
 	_, err = db.getNode(types.UserID(user.ID), "testnode3")
 	require.Error(t, err)
+
+	require.ErrorIs(t, db.DeleteNode(node), ErrNodeNotFound)
 }
 
 func TestListPeersManyNodes(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("test")
@@ -91,7 +94,7 @@ func TestListPeersManyNodes(t *testing.T) {
 }
 
 func TestExpireNode(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user, err := db.CreateUser(types.User{Name: "test"})
@@ -137,7 +140,7 @@ func TestExpireNode(t *testing.T) {
 }
 
 func TestDisableNodeExpiry(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user, err := db.CreateUser(types.User{Name: "test"})
@@ -303,7 +306,7 @@ func TestAutoApproveRoutes(t *testing.T) {
 		pmfs := policy.PolicyManagerFuncsForTest([]byte(tt.acl))
 		for i, pmf := range pmfs {
 			t.Run(fmt.Sprintf("%s-policy-index%d", tt.name, i), func(t *testing.T) {
-				adb, err := newSQLiteTestDB()
+				adb, err := newSQLiteTestDB(t)
 				require.NoError(t, err)
 
 				user, err := adb.CreateUser(types.User{Name: "test"})
@@ -356,7 +359,7 @@ func TestAutoApproveRoutes(t *testing.T) {
 				require.NoError(t, err)
 				require.NotNil(t, pm)
 
-				newRoutes1, changed1 := policy.ApproveRoutesWithPolicy(pm, node.View(), node.ApprovedRoutes, tt.routes)
+				newRoutes1, changed1 := policy.ApproveRoutesWithPolicy(pm, node.View(), node.ApprovedRoutes, views.SliceOf(tt.routes))
 				assert.Equal(t, tt.expectChange, changed1)
 
 				if changed1 {
@@ -365,7 +368,7 @@ func TestAutoApproveRoutes(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				newRoutes2, changed2 := policy.ApproveRoutesWithPolicy(pm, nodeTagged.View(), nodeTagged.ApprovedRoutes, tt.routes)
+				newRoutes2, changed2 := policy.ApproveRoutesWithPolicy(pm, nodeTagged.View(), nodeTagged.ApprovedRoutes, views.SliceOf(tt.routes))
 				if changed2 {
 					nodeTagged.ApprovedRoutes = types.Prefixes(newRoutes2)
 					err = adb.DB.Save(&nodeTagged).Error
@@ -520,7 +523,7 @@ func generateRandomNumber(t *testing.T, maxVal int64) int64 {
 }
 
 func TestListEphemeralNodes(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	if err != nil {
 		t.Fatalf("creating db: %s", err)
 	}
@@ -555,6 +558,7 @@ func TestListEphemeralNodes(t *testing.T) {
 		UserID:         &user.ID,
 		RegisterMethod: util.RegisterMethodAuthKey,
 		AuthKeyID:      &pakEphID,
+		Ephemeral:      true,
 	}
 
 	err = db.DB.Save(&node).Error
@@ -580,7 +584,7 @@ func TestListEphemeralNodes(t *testing.T) {
 
 func TestListPeers(t *testing.T) {
 	// Setup test database
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	if err != nil {
 		t.Fatalf("creating db: %s", err)
 	}
@@ -666,7 +670,7 @@ func TestListPeers(t *testing.T) {
 
 func TestListNodes(t *testing.T) {
 	// Setup test database
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	if err != nil {
 		t.Fatalf("creating db: %s", err)
 	}
