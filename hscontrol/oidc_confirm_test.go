@@ -5,12 +5,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"tailscale.com/types/key"
 )
 
 func newConfirmRequest(t *testing.T, authID types.AuthID, formCSRF, cookieCSRF string) *http.Request {
@@ -20,7 +23,7 @@ func newConfirmRequest(t *testing.T, authID types.AuthID, formCSRF, cookieCSRF s
 	req := httptest.NewRequestWithContext(
 		context.Background(),
 		http.MethodPost,
-		"/register/confirm/"+authID.String(),
+		"/register/confirm/"+authID.Raw(),
 		form,
 	)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -31,7 +34,7 @@ func newConfirmRequest(t *testing.T, authID types.AuthID, formCSRF, cookieCSRF s
 	})
 
 	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("auth_id", authID.String())
+	rctx.URLParams.Add("auth_id", authID.Raw())
 	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
 
 	return req
@@ -57,7 +60,7 @@ func TestRegisterConfirmHandler_RejectsCSRFMismatch(t *testing.T) {
 		UserID: 1,
 		CSRF:   "expected-csrf",
 	})
-	app.state.SetAuthCacheEntry(authID, regReq)
+	require.NoError(t, app.state.SetAuthCacheEntry(authID, regReq))
 
 	rec := httptest.NewRecorder()
 	provider.RegisterConfirmHandler(rec,
@@ -75,6 +78,62 @@ func TestRegisterConfirmHandler_RejectsCSRFMismatch(t *testing.T) {
 		"rejected POST must not clear the pending confirmation")
 }
 
+// TestRegisterConfirmHandler_AnswersTheValidatedRequest: the confirmation
+// answers the request whose pending confirmation and CSRF it checked. A
+// different request admitted under the same auth_id meanwhile is refused.
+func TestRegisterConfirmHandler_AnswersTheValidatedRequest(t *testing.T) {
+	t.Parallel()
+
+	app := createTestApp(t)
+	provider := &AuthProviderOIDC{h: app}
+	user := app.state.CreateUserForTest("confirmer")
+
+	authID := types.MustAuthID()
+	confirmed := types.NewRegisterAuthRequest(&types.RegistrationData{
+		MachineKey: key.NewMachine().Public(),
+		NodeKey:    key.NewNode().Public(),
+		Hostname:   "confirmed",
+	})
+	confirmed.SetPendingConfirmation(&types.PendingRegistrationConfirmation{
+		UserID: user.ID,
+		CSRF:   "csrf",
+	})
+	require.NoError(t, app.state.SetAuthCacheEntry(authID, confirmed))
+
+	replacement := types.NewRegisterAuthRequest(&types.RegistrationData{
+		MachineKey: key.NewMachine().Public(),
+		NodeKey:    key.NewNode().Public(),
+		Hostname:   "replacement",
+	})
+
+	// The handler looks the user up between validating the request and
+	// answering it: swap the request there.
+	var swap sync.Once
+
+	gdb := app.state.DB().DB
+	require.NoError(t, gdb.Callback().Query().After("gorm:query").Register("swap_auth_request", func(tx *gorm.DB) {
+		if tx.Statement.Table != "users" {
+			return
+		}
+
+		swap.Do(func() {
+			app.state.DeleteAuthCacheEntryForTest(authID)
+			assert.NoError(t, app.state.SetAuthCacheEntry(authID, replacement))
+		})
+	}))
+	t.Cleanup(func() { _ = gdb.Callback().Query().Remove("swap_auth_request") })
+
+	rec := httptest.NewRecorder()
+	provider.RegisterConfirmHandler(rec, newConfirmRequest(t, authID, "csrf", "csrf"))
+
+	assert.Equal(t, http.StatusGone, rec.Code, "body=%s", rec.Body.String())
+	assert.Zero(t, app.state.ListNodes().Len(), "the replacement must not be registered")
+
+	cached, ok := app.state.GetAuthCacheEntry(authID)
+	require.True(t, ok, "the replacement must still be pending")
+	assert.Same(t, replacement, cached)
+}
+
 // TestRegisterConfirmHandler_RejectsWithoutPending verifies that
 // /register/confirm refuses to finalise a registration that did not
 // first complete the OIDC interstitial. Without this check an attacker
@@ -89,9 +148,9 @@ func TestRegisterConfirmHandler_RejectsWithoutPending(t *testing.T) {
 	authID := types.MustAuthID()
 	// Cached registration with NO pending confirmation set — i.e. the
 	// OIDC callback has not run yet.
-	app.state.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(
+	require.NoError(t, app.state.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(
 		&types.RegistrationData{Hostname: "no-oidc-yet"},
-	))
+	)))
 
 	rec := httptest.NewRecorder()
 	provider.RegisterConfirmHandler(rec,
@@ -100,4 +159,42 @@ func TestRegisterConfirmHandler_RejectsWithoutPending(t *testing.T) {
 
 	assert.Equal(t, http.StatusForbidden, rec.Code,
 		"confirm without prior OIDC pending state must be rejected with 403")
+}
+
+// TestRegisterConfirmReloadOfASpentLink: the browser reloads the confirmation
+// page of a
+// registration an admin rejected; 002 promises 410 for a spent link.
+func TestRegisterConfirmReloadOfASpentLink(t *testing.T) {
+	app := createTestApp(t)
+	provider := &AuthProviderOIDC{h: app}
+	user := app.state.CreateUserForTest("alice")
+
+	get := func(id types.AuthID) int {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/register/confirm/"+id.Raw(), nil)
+		req.AddCookie(&http.Cookie{Name: registerConfirmCSRFCookie, Value: "c"}) //nolint:gosec
+
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("auth_id", id.Raw())
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+		rec := httptest.NewRecorder()
+		provider.RegisterConfirmGetHandler(rec, req)
+
+		return rec.Code
+	}
+
+	pending := func() types.AuthID {
+		id := types.MustAuthID()
+		r := types.NewRegisterAuthRequest(&types.RegistrationData{Hostname: "h"})
+		r.SetPendingConfirmation(&types.PendingRegistrationConfirmation{UserID: user.ID, CSRF: "c"})
+		require.NoError(t, app.state.SetAuthCacheEntry(id, r))
+
+		return id
+	}
+
+	open := pending()
+	require.Equal(t, http.StatusOK, get(open), "control: a pending link opens")
+
+	spent := pending()
+	require.NoError(t, app.state.AnswerAuthRequest(t.Context(), spent, nil, false))
+	require.Equal(t, http.StatusGone, get(spent), "a rejected link is spent")
 }

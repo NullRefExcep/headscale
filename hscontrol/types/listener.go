@@ -5,8 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
-
-	"github.com/spf13/viper"
+	"syscall"
 )
 
 var errEmptyListenAddr = errors.New("address is empty")
@@ -32,7 +31,7 @@ func (e *ListenerBindError) Error() string {
 func (e *ListenerBindError) Unwrap() error { return e.Err }
 
 // PortFromAddr resolves the numeric port of a TCP listen address.
-// Accepts host:port form with either a numeric port or one of the named
+// Accepts host:port form with either a numeric port from 0 to 65535 or one of the named
 // services "http" / "https". The named-service table is intentionally
 // hardcoded so this stays a pure string->int mapping with no network or
 // /etc/services lookups.
@@ -53,119 +52,46 @@ func PortFromAddr(addr string) (int, error) {
 		return 443, nil
 	}
 
-	p, err := strconv.Atoi(port)
+	p, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
 		return 0, fmt.Errorf("parse port from %q: %w", addr, err)
 	}
 
-	return p, nil
+	return int(p), nil
 }
 
-// listenersOverlap reports whether two parsed TCP listen addresses would
-// compete for the same kernel socket. Mirrors kernel rules:
-//   - different ports                              → false
-//   - same port + a wildcard host on either side   → true
-//   - same port + identical specific host          → true
-//   - same port + different specific hosts         → false
-func listenersOverlap(aHost string, aPort int, bHost string, bPort int) bool {
-	if aPort != bPort {
-		return false
+// ExplainBindError augments specific error classes with operator
+// hints. The underlying chain is left intact so errors.Is / errors.As
+// continue to walk to ListenerBindError, syscall.EADDRINUSE, etc.
+func ExplainBindError(err error) error {
+	var bindErr *ListenerBindError
+	if !errors.As(err, &bindErr) {
+		return err
 	}
 
-	if isWildcardHost(aHost) || isWildcardHost(bHost) {
-		return true
-	}
-
-	return aHost == bHost
-}
-
-func isWildcardHost(h string) bool {
-	switch h {
-	case "", "0.0.0.0", "::", "[::]":
-		return true
-	}
-
-	return false
-}
-
-// validateListenerCollisions records a *ConfigError for each pair of
-// configured TCP listeners that would bind the same kernel socket. The
-// ACME HTTP-01 challenge listener is only considered when a hostname is
-// set and the HTTP-01 challenge is selected.
-//
-// Parsing happens up-front, once per listener: a malformed address
-// produces a ConfigError tied to its own YAML key, so an operator can
-// see exactly which value to fix instead of guessing from a paired
-// comparison.
-func validateListenerCollisions(v *configValidator) {
-	type spec struct {
-		key, addr string
-		host      string
-		port      int
-		parsed    bool
-		active    bool
-	}
-
-	listenAddr := viper.GetString("listen_addr")
-	grpcAddr := viper.GetString("grpc_listen_addr")
-	metricsAddr := viper.GetString("metrics_listen_addr")
-	acmeAddr := viper.GetString("tls_letsencrypt_listen")
-
-	listeners := []spec{
-		{key: "listen_addr", addr: listenAddr, active: listenAddr != ""},
-		{key: "grpc_listen_addr", addr: grpcAddr, active: grpcAddr != ""},
-		{key: "metrics_listen_addr", addr: metricsAddr, active: metricsAddr != ""},
-		{
-			key:  "tls_letsencrypt_listen",
-			addr: acmeAddr,
-			active: acmeAddr != "" &&
-				viper.GetString("tls_letsencrypt_hostname") != "" &&
-				viper.GetString("tls_letsencrypt_challenge_type") == HTTP01ChallengeType,
-		},
-	}
-
-	for i := range listeners {
-		l := &listeners[i]
-		if !l.active {
-			continue
+	switch {
+	case errors.Is(err, syscall.EADDRINUSE):
+		port, perr := PortFromAddr(bindErr.Addr)
+		if perr != nil {
+			return fmt.Errorf(
+				"%w\n\nHint: another process on this host is bound to the same address. "+
+					"Find it with: sudo ss -tlnp",
+				err)
 		}
 
-		port, err := PortFromAddr(l.addr)
-		if err != nil {
-			v.Add(&ConfigError{
-				Reason:  "cannot parse " + l.key,
-				Current: []KV{{l.key, l.addr}},
-				Detail:  err.Error(),
-				Hint:    `use host:port form, e.g. "0.0.0.0:8080"`,
-			})
+		return fmt.Errorf(
+			"%w\n\nHint: another process on this host is bound to the same address. "+
+				"Find it with: sudo ss -tlnp 'sport = :%d'",
+			err, port)
 
-			continue
-		}
-
-		host, _, _ := net.SplitHostPort(l.addr)
-		l.host = host
-		l.port = port
-		l.parsed = true
+	case errors.Is(err, syscall.EACCES):
+		return fmt.Errorf(
+			"%w\n\nHint: binding to a privileged port (<1024) requires root or "+
+				"CAP_NET_BIND_SERVICE. The shipped systemd unit grants this capability; "+
+				"if running manually, use sudo or "+
+				"`setcap cap_net_bind_service=+ep ./headscale`",
+			err)
 	}
 
-	for i := range listeners {
-		for j := i + 1; j < len(listeners); j++ {
-			a, b := listeners[i], listeners[j]
-			if !a.parsed || !b.parsed {
-				continue
-			}
-
-			if !listenersOverlap(a.host, a.port, b.host, b.port) {
-				continue
-			}
-
-			v.Add(&ConfigError{
-				Reason:        fmt.Sprintf("%s and %s would bind the same TCP socket", a.key, b.key),
-				Current:       []KV{{a.key, a.addr}},
-				ConflictsWith: []KV{{b.key, b.addr}},
-				Hint:          "give each listener a distinct port, or bind them to different non-wildcard hosts",
-				See:           "https://headscale.net/stable/ref/tls/",
-			})
-		}
-	}
+	return err
 }

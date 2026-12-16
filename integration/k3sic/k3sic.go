@@ -177,6 +177,10 @@ func New(
 			"--disable", "servicelb",
 			"--disable", "metrics-server",
 			"--disable-network-policy",
+			// The embedded CCM can start before its RBAC is authorised and
+			// exit "forbidden", which shuts k3s down into a restart loop.
+			// Nothing here needs it once servicelb is disabled.
+			"--disable-cloud-controller",
 			"--snapshotter", "native",
 			"--tls-san", hostname,
 		},
@@ -486,11 +490,11 @@ func (k *K3sInContainer) DumpDiagnostics() {
 		label := strings.Join(c, " ")
 
 		if err != nil {
-			log.Printf("[k3s diag] %s failed: %v (stderr: %s)", label, err, stderr)
+			log.Printf("[k3s diag] %s failed: %v (stderr: %s)", label, err, dockertestutil.Redact(stderr))
 			continue
 		}
 
-		log.Printf("[k3s diag] %s:\n%s", label, out)
+		log.Printf("[k3s diag] %s:\n%s", label, dockertestutil.Redact(out))
 	}
 }
 

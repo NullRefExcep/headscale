@@ -7,7 +7,6 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,6 +30,10 @@ func TestPortFromAddr(t *testing.T) {
 		{"empty", "", 0, true},
 		{"no-port", "0.0.0.0", 0, true},
 		{"unknown-named", ":bogus", 0, true},
+		{"highest-port", ":65535", 65535, false},
+		{"port-above-range", ":65536", 0, true},
+		{"negative-port", ":-1", 0, true},
+		{"signed-port", ":+80", 0, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -42,68 +45,6 @@ func TestPortFromAddr(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
-func TestListenersOverlap(t *testing.T) {
-	tests := []struct {
-		name        string
-		aHost       string
-		aPort       int
-		bHost       string
-		bPort       int
-		wantOverlap bool
-	}{
-		{"different-ports", "", 80, "", 443, false},
-		{"same-port-wildcard", "", 80, "", 80, true},
-		{"wildcard-vs-loopback-same-port", "0.0.0.0", 80, "127.0.0.1", 80, true},
-		{"loopback-vs-wildcard-same-port", "127.0.0.1", 80, "0.0.0.0", 80, true},
-		{"ipv6-wildcard-vs-numeric", "[::]", 80, "0.0.0.0", 80, true},
-		{"different-specific-hosts-same-port", "192.168.1.1", 80, "192.168.1.2", 80, false},
-		{"same-specific-host-same-port", "127.0.0.1", 80, "127.0.0.1", 80, true},
-		{"same-specific-host-different-port", "127.0.0.1", 80, "127.0.0.1", 81, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := listenersOverlap(tt.aHost, tt.aPort, tt.bHost, tt.bPort)
-			assert.Equal(t, tt.wantOverlap, got)
-		})
-	}
-}
-
-// TestValidateListenerCollisions_BlamesParseFailure pins each parse
-// error to the listener whose address is malformed, even when paired
-// with a well-formed sibling.
-func TestValidateListenerCollisions_BlamesParseFailure(t *testing.T) {
-	tests := []struct {
-		name    string
-		bad     string // YAML key whose addr is malformed
-		good    string // sibling key with a valid addr
-		badAddr string
-	}{
-		{"bad-listen_addr", "listen_addr", "grpc_listen_addr", "garbage"},
-		{"bad-grpc_listen_addr", "grpc_listen_addr", "listen_addr", "also-garbage"},
-		{"bad-metrics_listen_addr", "metrics_listen_addr", "listen_addr", "no-port"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			viper.Reset()
-			viper.Set(tt.bad, tt.badAddr)
-			viper.Set(tt.good, ":9999")
-
-			v := &configValidator{}
-			validateListenerCollisions(v)
-
-			err := v.Err()
-			require.Error(t, err)
-
-			errs := ConfigErrors(err)
-			require.Len(t, errs, 1, "expected exactly one parse error")
-			assert.Equal(t, "cannot parse "+tt.bad, errs[0].Reason)
-			require.Len(t, errs[0].Current, 1)
-			assert.Equal(t, tt.bad, errs[0].Current[0].Key)
-			assert.Equal(t, tt.badAddr, errs[0].Current[0].Value)
 		})
 	}
 }
@@ -147,18 +88,111 @@ func TestListenerBindError_Render(t *testing.T) {
 	)
 }
 
-func TestIsWildcardHost(t *testing.T) {
-	wildcards := []string{"", "0.0.0.0", "::", "[::]"}
-	for _, h := range wildcards {
-		t.Run("wildcard-"+h, func(t *testing.T) {
-			assert.True(t, isWildcardHost(h))
-		})
+var errClassifierUnrelated = errors.New("not a bind error")
+
+func TestExplainBindError(t *testing.T) {
+	tests := []struct {
+		name              string
+		err               error
+		wantHintSubstr    []string
+		wantHintNotSubstr []string
+		wantUnchanged     bool
+	}{
+		{
+			name: "eaddrinuse-numeric-port",
+			err: &ListenerBindError{
+				Listener: "main HTTP",
+				YAMLKey:  "listen_addr",
+				Addr:     "0.0.0.0:443",
+				Err:      &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRINUSE},
+			},
+			wantHintSubstr: []string{
+				"another process on this host is bound to the same address",
+				"sudo ss -tlnp 'sport = :443'",
+			},
+		},
+		{
+			name: "eaddrinuse-named-port",
+			err: &ListenerBindError{
+				Listener: "ACME HTTP-01 challenge",
+				YAMLKey:  "tls.acme.http_listen_addr",
+				Addr:     ":http",
+				Err:      &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRINUSE},
+			},
+			wantHintSubstr: []string{"sudo ss -tlnp 'sport = :80'"},
+		},
+		{
+			name: "eaccess-privileged-port",
+			err: &ListenerBindError{
+				Listener: "main HTTP",
+				YAMLKey:  "listen_addr",
+				Addr:     "0.0.0.0:80",
+				Err:      &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EACCES},
+			},
+			wantHintSubstr: []string{
+				"privileged port",
+				"CAP_NET_BIND_SERVICE",
+				"setcap cap_net_bind_service=+ep ./headscale`",
+			},
+		},
+		{
+			name:          "non-bind-error-passes-through",
+			err:           errClassifierUnrelated,
+			wantUnchanged: true,
+		},
+		{
+			name: "bind-error-without-known-syscall",
+			err: &ListenerBindError{
+				Listener: "main HTTP",
+				YAMLKey:  "listen_addr",
+				Addr:     "0.0.0.0:80",
+				Err:      errClassifierUnrelated,
+			},
+			wantUnchanged: true,
+		},
+		{
+			name: "wrapped-eaddrinuse-still-classified",
+			err: fmt.Errorf("serve: %w", &ListenerBindError{
+				Listener: "metrics",
+				YAMLKey:  "metrics_listen_addr",
+				Addr:     "127.0.0.1:9090",
+				Err:      &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRINUSE},
+			}),
+			wantHintSubstr: []string{"sudo ss -tlnp 'sport = :9090'"},
+		},
+		{
+			name: "eaddrinuse-unparseable-addr-omits-port",
+			err: &ListenerBindError{
+				Listener: "main HTTP",
+				YAMLKey:  "listen_addr",
+				Addr:     "garbage",
+				Err:      &net.OpError{Op: "listen", Net: "tcp", Err: syscall.EADDRINUSE},
+			},
+			wantHintSubstr:    []string{"sudo ss -tlnp"},
+			wantHintNotSubstr: []string{":0", "sport ="},
+		},
 	}
 
-	specifics := []string{"127.0.0.1", "192.168.1.1", "::1", "example.com"}
-	for _, h := range specifics {
-		t.Run("specific-"+h, func(t *testing.T) {
-			assert.False(t, isWildcardHost(h))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ExplainBindError(tt.err)
+
+			if tt.wantUnchanged {
+				require.ErrorIs(t, got, tt.err)
+				assert.Equal(t, tt.err.Error(), got.Error())
+
+				return
+			}
+
+			require.ErrorIs(t, got, tt.err)
+
+			for _, want := range tt.wantHintSubstr {
+				assert.Contains(t, got.Error(), want)
+			}
+
+			for _, unwanted := range tt.wantHintNotSubstr {
+				assert.NotContains(t, got.Error(), unwanted)
+			}
 		})
 	}
 }

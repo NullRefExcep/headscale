@@ -14,29 +14,35 @@ defaults:
   run:
     shell: nix develop --fallback --command bash -e {0}
 
+permissions:
+  contents: read
+
 jobs:
   build-nix:
     runs-on: ubuntu-latest
-    permissions: write-all
+    permissions:
+      contents: read
+      # The vendor hash review comment.
+      pull-requests: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
       - name: Get changed files
         id: changed-files
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        uses: dorny/paths-filter@v4.0.3
         with:
           filters: |
             files:
               - '*.nix'
               - 'go.*'
               - '**/*.go'
-              - 'flake.lock'
+              - '.tack/**'
               - 'flakehashes.json'
-              - 'config-example.yaml'
-      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # main
+      - uses: NixOS/nix-installer-action@v1.0.0
         if: steps.changed-files.outputs.files == 'true'
-      - uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+      - uses: Mic92/hestia@v3.1.0
         if: steps.changed-files.outputs.files == 'true'
 
       - name: Check vendor hash
@@ -50,8 +56,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Vendor hash diverging
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         if: failure() && steps.vendorhash.outcome == 'failure'
+        env:
+          EXPECTED_SRI: ${{ steps.vendorhash.outputs.expected_sri }}
+          ACTUAL_SRI: ${{ steps.vendorhash.outputs.actual_sri }}
         with:
           github-token: ${{secrets.GITHUB_TOKEN}}
           script: |
@@ -59,18 +68,69 @@ jobs:
               pull_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body: 'Vendor hash in `flakehashes.json` is stale (was `${{ steps.vendorhash.outputs.expected_sri }}`, should be `${{ steps.vendorhash.outputs.actual_sri }}`). Run `go run ./cmd/vendorhash update` and commit the result.'
+              body: `Vendor hash in \`flakehashes.json\` is stale (was \`${process.env.EXPECTED_SRI}\`, should be \`${process.env.ACTUAL_SRI}\`). Run \`go run ./cmd/vendorhash update\` and commit the result.`
             })
 
       - name: Run nix build
         if: steps.changed-files.outputs.files == 'true'
         run: nix build --fallback
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         if: steps.changed-files.outputs.files == 'true'
         with:
           name: headscale-linux
           path: result/bin/headscale
+  # The tests of the CLI with the whole tree checked out: some read the
+  # docs, the nix files and the workflows, which the nix checks filter out.
+  test-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: NixOS/nix-installer-action@v1.0.0
+      - uses: Mic92/hestia@v3.1.0
+
+      - name: Test the CLI
+        env:
+          CGO_ENABLED: 0
+        run: go test ./cmd/headscale/... ./cmdline/... ./client/...
+
+  # Tab in real shells against the built binary: the only test that sees
+  # cobra's scripts and the completion protocol together. It records what
+  # bash, zsh, fish and PowerShell do, their known faults included, so a
+  # cobra bump or a change of the CLI shows as a diff.
+  cli-shells:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get changed files
+        id: changed-files
+        uses: dorny/paths-filter@v4.0.3
+        with:
+          filters: |
+            files:
+              - 'go.mod'
+              - 'go.sum'
+              - 'flake.nix'
+              - '.tack/**'
+              - 'cmdline/**'
+              - 'cmd/headscale/*.go'
+              - 'cmd/headscale/cli/**'
+              - '.github/workflows/build.yml'
+      - uses: NixOS/nix-installer-action@v1.0.0
+        if: steps.changed-files.outputs.files == 'true'
+      - uses: Mic92/hestia@v3.1.0
+        if: steps.changed-files.outputs.files == 'true'
+
+      - name: Tab in bash, zsh, fish and PowerShell
+        if: steps.changed-files.outputs.files == 'true'
+        # The shells live in a dev shell of their own.
+        shell: nix develop .#shells --fallback --command bash -e {0}
+        run: cmd/headscale/cli/testdata/shells/run.sh
+
   build-cross:
     runs-on: ubuntu-latest
     strategy:
@@ -81,16 +141,18 @@ jobs:
           - "GOARCH=arm64 GOOS=darwin"
           - "GOARCH=amd64 GOOS=darwin"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # main
-      - uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: NixOS/nix-installer-action@v1.0.0
+      - uses: Mic92/hestia@v3.1.0
 
       - name: Run go cross compile
         env:
           CGO_ENABLED: 0
         run: env ${{ matrix.env }} go build -o "headscale"
           ./cmd/headscale
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: "headscale-${{ matrix.env }}"
           path: "headscale"
