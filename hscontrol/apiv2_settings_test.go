@@ -14,14 +14,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// settingsAPIWithConfig registers the v2 API over a Backend carrying cfg and a
-// zero State — the settings GET reads only b.Cfg, so the other handlers (which
-// would need State) are simply never hit.
+// settingsAPIWithConfig registers the v2 API over a Backend carrying cfg. The
+// settings GET reads b.Cfg and, for device approval, the State.
 func settingsAPIWithConfig(t *testing.T, cfg *types.Config) humatest.TestAPI {
 	t.Helper()
 
 	_, api := humatest.New(t, apiv2.Config())
-	apiv2.Register(api, apiv2.Backend{Cfg: cfg})
+	app := createTestApp(t, func(c *types.Config) { c.Node.DeviceApproval = cfg.Node.DeviceApproval })
+	apiv2.Register(api, apiv2.Backend{Cfg: cfg, State: app.state})
 
 	return api
 }
@@ -48,22 +48,24 @@ func TestAPIv2SettingsComputedFields(t *testing.T) {
 		wantHTTPS           bool
 		wantKeyDurationDays int
 		wantACLsExtManaged  bool
+		wantApproval        bool
 	}{
 		{
 			name: "defaults",
 			cfg:  types.Config{},
 		},
 		{
-			name:      "https via cert path",
-			cfg:       types.Config{TLS: types.TLSConfig{CertPath: "/x/cert.pem"}},
+			name: "https via node certificates",
+			cfg: types.Config{
+				DNSConfig: types.DNSConfig{Certificates: types.CertificatesConfig{Enabled: true}},
+			},
 			wantHTTPS: true,
 		},
 		{
-			name: "https via letsencrypt",
-			cfg: types.Config{
-				TLS: types.TLSConfig{LetsEncrypt: types.LetsEncryptConfig{Hostname: "hs.example.com"}},
-			},
-			wantHTTPS: true,
+			// httpsEnabled is the node certificate toggle; the server's
+			// own TLS does not let nodes get certificates.
+			name: "server tls is not https",
+			cfg:  types.Config{TLS: types.TLSConfig{CertPath: "/x/cert.pem"}},
 		},
 		{
 			name:                "key duration 7d",
@@ -86,6 +88,11 @@ func TestAPIv2SettingsComputedFields(t *testing.T) {
 			wantACLsExtManaged: true,
 		},
 		{
+			name:         "device approval",
+			cfg:          types.Config{Node: types.NodeConfig{DeviceApproval: true}},
+			wantApproval: true,
+		},
+		{
 			name: "acls db mode",
 			cfg:  types.Config{Policy: types.PolicyConfig{Mode: types.PolicyModeDB}},
 		},
@@ -98,6 +105,7 @@ func TestAPIv2SettingsComputedFields(t *testing.T) {
 			assert.Equal(t, tt.wantHTTPS, s.HTTPSEnabled)
 			assert.Equal(t, tt.wantKeyDurationDays, s.DevicesKeyDurationDays)
 			assert.Equal(t, tt.wantACLsExtManaged, s.ACLsExternallyManagedOn)
+			assert.Equal(t, tt.wantApproval, s.DevicesApprovalOn)
 			assert.Equal(t, "none", s.UsersRoleAllowedToJoinExternalTailnets)
 		})
 	}
@@ -107,36 +115,58 @@ func TestAPIv2SettingsComputedFields(t *testing.T) {
 // even with every config knob set, they must not pick up signal.
 func TestAPIv2SettingsConstantOffFields(t *testing.T) {
 	cfg := types.Config{
-		TLS:    types.TLSConfig{CertPath: "/x/cert.pem"},
-		Node:   types.NodeConfig{Expiry: 90 * 24 * time.Hour},
-		Policy: types.PolicyConfig{Mode: types.PolicyModeFile},
+		TLS:       types.TLSConfig{CertPath: "/x/cert.pem"},
+		DNSConfig: types.DNSConfig{Certificates: types.CertificatesConfig{Enabled: true}},
+		Node:      types.NodeConfig{Expiry: 90 * 24 * time.Hour, DeviceApproval: true},
+		Policy:    types.PolicyConfig{Mode: types.PolicyModeFile},
 	}
 
 	s := getSettings(t, settingsAPIWithConfig(t, &cfg))
 
-	// Only the four computed fields reflect cfg; everything else stays off.
+	// Only the computed fields reflect cfg; everything else stays off.
 	want := apiv2.TailnetSettings{
 		ACLsExternallyManagedOn:                true,
+		DevicesApprovalOn:                      true,
 		DevicesKeyDurationDays:                 90,
 		HTTPSEnabled:                           true,
 		UsersRoleAllowedToJoinExternalTailnets: "none",
+		RouteSelection:                         "active-passive-failover",
 	}
 	if diff := cmp.Diff(want, s); diff != "" {
 		t.Errorf("settings mismatch (-want +got):\n%s", diff)
 	}
 }
 
-// TestAPIv2SettingsPatchUnsupported confirms writes are rejected and inert.
+// TestAPIv2SettingsPatchUnsupported confirms changes are rejected and inert,
+// device approval included: it is set in the configuration only.
 func TestAPIv2SettingsPatchUnsupported(t *testing.T) {
 	app := createTestApp(t)
 	api := registerAPIV2(t, app)
 
-	patch := api.Patch("/api/v2/tailnet/-/settings", map[string]any{"devicesApprovalOn": true})
-	assert.Equal(t, http.StatusNotImplemented, patch.Code)
-	assert.Contains(t, patch.Body.String(), `"message"`)
+	for _, body := range []map[string]any{
+		{"devicesApprovalOn": true},
+		{"devicesAutoUpdatesOn": true},
+		{"devicesApprovalOn": false, "devicesKeyDurationDays": 1},
+	} {
+		patch := api.Patch("/api/v2/tailnet/-/settings", body)
+		assert.Equal(t, http.StatusNotImplemented, patch.Code, body)
+		assert.Contains(t, patch.Body.String(), `"message"`, body)
+	}
+
+	// A body that changes nothing applies: Terraform sends what it is
+	// configured with, and the Go client sends unset fields as null.
+	for _, body := range []map[string]any{
+		{"devicesApprovalOn": false},
+		{"devicesApprovalOn": false, "aclsExternalLink": nil},
+		{},
+	} {
+		patch := api.Patch("/api/v2/tailnet/-/settings", body)
+		assert.Equal(t, http.StatusOK, patch.Code, body)
+	}
 
 	// The rejected PATCH did not mutate anything.
 	assert.False(t, getSettings(t, api).DevicesApprovalOn)
+	assert.False(t, app.state.DeviceApproval())
 }
 
 // TestAPIv2SettingsNonDefaultTailnet404 — the tailnet check runs before the

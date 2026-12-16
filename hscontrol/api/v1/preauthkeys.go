@@ -1,3 +1,5 @@
+// TODO(0.33): remove with /api/v1.
+
 package apiv1
 
 import (
@@ -16,19 +18,20 @@ func init() {
 	registrations = append(registrations, registerPreAuthKeys)
 }
 
-// PreAuthKey is the v1 PreAuthKey message. User is a pointer with no omitempty
-// so tagged (system-created) keys emit "user":null. Expiration and CreatedAt
-// are always emitted, zero-stamped when unset.
+// PreAuthKey is the v1 PreAuthKey message. User and Expiration are pointers
+// with no omitempty so tagged (system-created) keys emit "user":null and keys
+// that never expire emit "expiration":null. CreatedAt is always emitted,
+// zero-stamped when unset.
 type PreAuthKey struct {
-	User       *User     `json:"user"`
-	ID         string    `format:"uint64"   json:"id"`
-	Key        string    `json:"key"`
-	Reusable   bool      `json:"reusable"`
-	Ephemeral  bool      `json:"ephemeral"`
-	Used       bool      `json:"used"`
-	Expiration time.Time `json:"expiration"`
-	CreatedAt  time.Time `json:"createdAt"`
-	ACLTags    []string  `json:"aclTags"    nullable:"false"`
+	User       *User      `json:"user"`
+	ID         string     `format:"uint64"   json:"id"`
+	Key        string     `json:"key"`
+	Reusable   bool       `json:"reusable"`
+	Ephemeral  bool       `json:"ephemeral"`
+	Used       bool       `json:"used"`
+	Expiration *time.Time `json:"expiration" nullable:"true"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	ACLTags    []string   `json:"aclTags"    nullable:"false"`
 }
 
 // CreatePreAuthKeyRequestBody is the v1.CreatePreAuthKeyRequest body. Every
@@ -102,12 +105,6 @@ func registerPreAuthKeys(api huma.API, b Backend) {
 			}
 		}
 
-		// CreatePreAuthKey requires a non-nil pointer; zero-stamp when unset.
-		var expiration time.Time
-		if in.Body.Expiration != nil {
-			expiration = *in.Body.Expiration
-		}
-
 		var userID *types.UserID
 
 		if user != 0 {
@@ -119,11 +116,12 @@ func registerPreAuthKeys(api huma.API, b Backend) {
 			userID = u.TypedID()
 		}
 
+		// Omitted persists as NULL (never expires); the zero time reads as expired.
 		preAuthKey, err := b.State.CreatePreAuthKey(
 			userID,
 			in.Body.Reusable,
 			in.Body.Ephemeral,
-			&expiration,
+			in.Body.Expiration,
 			in.Body.ACLTags,
 		)
 		if err != nil {
@@ -202,9 +200,14 @@ func registerPreAuthKeys(api huma.API, b Backend) {
 
 		out := &listPreAuthKeysOutput{}
 
-		out.Body.PreAuthKeys = make([]PreAuthKey, len(preAuthKeys))
+		out.Body.PreAuthKeys = make([]PreAuthKey, 0, len(preAuthKeys))
 		for i := range preAuthKeys {
-			out.Body.PreAuthKeys[i] = preAuthKeyToResponse(&preAuthKeys[i])
+			if preAuthKeys[i].Revoked == nil {
+				out.Body.PreAuthKeys = append(
+					out.Body.PreAuthKeys,
+					preAuthKeyToResponse(&preAuthKeys[i]),
+				)
+			}
 		}
 
 		return out, nil
@@ -215,20 +218,17 @@ func registerPreAuthKeys(api huma.API, b Backend) {
 // plaintext key is returned only here; Used is always false.
 func preAuthKeyNewToResponse(key *types.PreAuthKeyNew) PreAuthKey {
 	out := PreAuthKey{
-		ID:        formatID(key.ID),
-		Key:       key.Key,
-		Reusable:  key.Reusable,
-		Ephemeral: key.Ephemeral,
-		ACLTags:   nonNilTags(key.Tags),
+		ID:         formatID(key.ID),
+		Key:        key.Key,
+		Reusable:   key.Reusable,
+		Ephemeral:  key.Ephemeral,
+		ACLTags:    nonNilTags(key.Tags),
+		Expiration: key.Expiration,
 	}
 
 	if key.User != nil {
 		u := userFromView(key.User.View())
 		out.User = &u
-	}
-
-	if key.Expiration != nil {
-		out.Expiration = *key.Expiration
 	}
 
 	if key.CreatedAt != nil {
@@ -242,21 +242,18 @@ func preAuthKeyNewToResponse(key *types.PreAuthKeyNew) PreAuthKey {
 // field masked (see maskedPreAuthKey).
 func preAuthKeyToResponse(key *types.PreAuthKey) PreAuthKey {
 	out := PreAuthKey{
-		ID:        formatID(key.ID),
-		Key:       maskedPreAuthKey(key.Prefix),
-		Reusable:  key.Reusable,
-		Ephemeral: key.Ephemeral,
-		Used:      key.Used,
-		ACLTags:   nonNilTags(key.Tags),
+		ID:         formatID(key.ID),
+		Key:        maskedPreAuthKey(key.Prefix),
+		Reusable:   key.Reusable,
+		Ephemeral:  key.Ephemeral,
+		Used:       key.Used,
+		ACLTags:    nonNilTags(key.Tags),
+		Expiration: key.Expiration,
 	}
 
 	if key.User != nil {
 		u := userFromView(key.User.View())
 		out.User = &u
-	}
-
-	if key.Expiration != nil {
-		out.Expiration = *key.Expiration
 	}
 
 	if key.CreatedAt != nil {

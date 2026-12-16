@@ -23,13 +23,15 @@ logs/
 vendor/
 
 dist/
+/release-assets/
 /headscale
 config.yaml
 config*.yaml
-!config-example.yaml
+!docs/ref/config-example.yaml
 derp.yaml
 *.hujson
-!hscontrol/policy/v2/testdata/*/*.hujson
+!hscontrol/policy/v2/testdata/**/*.hujson
+!hscontrol/servertest/testdata/*/*.hujson
 *.key
 /db.sqlite
 *.sqlite3
@@ -44,10 +46,9 @@ control_logs/
 result
 .direnv/
 
-integration_test/etc/config.dump.yaml
-
 # OpenAPI spec is served live from the code and emitted on demand, not committed
 /openapi/v1/headscale.yaml
+/openapi/v2/headscale.yaml
 
 # MkDocs
 .cache
@@ -58,3 +59,9 @@ __debug_bin
 node_modules/
 package-lock.json
 package.json
+
+# Rapid writes the input of a failed property here; a fix comes with a plain test instead.
+**/testdata/rapid/
+
+# Local Rewind exports contain guest memory and inputs.
+/rewind-failures/

@@ -22,12 +22,6 @@ var (
 	errGeneratedIPBytesInvalid = errors.New("generated ip bytes are invalid ip")
 	errGeneratedIPNotInPrefix  = errors.New("generated ip not in prefix")
 	errIPAllocatorNil          = errors.New("ip allocator was nil")
-	// Tailscale reserves these CGNAT ranges for internal services.
-	// See https://tailscale.com/docs/reference/ip-pool.
-	reservedTailscaleIPv4Ranges = []netip.Prefix{
-		netip.MustParsePrefix("100.100.0.0/24"),
-		netip.MustParsePrefix("100.100.100.0/24"),
-	}
 )
 
 // IPAllocator is a singleton responsible for allocating
@@ -146,43 +140,54 @@ func NewIPAllocator(
 	return &ret, nil
 }
 
-func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
-	return i.NextFor(IPAllocationRequest{})
-}
-
-// IPAllocationRequest describes the policy constraints for one allocation.
-// When IPv4Pools is empty, the allocator uses its configured IPv4 prefix and
-// skips ExcludedIPv4Pools. When IPv4Pools is non-empty, it tries those pools in
-// order and fails if all of them are exhausted.
 type IPAllocationRequest struct {
 	IPv4Pools         []netip.Prefix
 	ExcludedIPv4Pools []netip.Prefix
 }
 
-// NextFor allocates addresses satisfying request. IPv6 allocation is
-// unaffected by IPv4 pool selection.
-func (i *IPAllocator) NextFor(request IPAllocationRequest) (*netip.Addr, *netip.Addr, error) {
+func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
+	return i.NextFor(IPAllocationRequest{})
+}
+
+func (i *IPAllocator) NextFor(
+	request IPAllocationRequest,
+) (*netip.Addr, *netip.Addr, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
 	var (
 		err  error
 		ret4 *netip.Addr
 		ret6 *netip.Addr
 	)
 
+	prev4 := i.prev4
+
 	if i.prefix4 != nil {
 		if len(request.IPv4Pools) == 0 {
-			ret4, err = i.allocateNextExcluding(&i.prev4, i.prefix4, request.ExcludedIPv4Pools)
+			ret4, err = i.allocateNextExcludingLocked(
+				&i.prev4,
+				i.prefix4,
+				request.ExcludedIPv4Pools,
+			)
 		} else {
-			ret4, err = i.allocateFromPools(request.IPv4Pools)
+			ret4, err = i.allocateFromPoolsLocked(request.IPv4Pools)
 		}
-
 		if err != nil {
 			return nil, nil, fmt.Errorf("allocating IPv4 address: %w", err)
 		}
 	}
 
 	if i.prefix6 != nil {
-		ret6, err = i.allocateNext(&i.prev6, i.prefix6)
+		ret6, err = i.allocateNextLocked(&i.prev6, i.prefix6)
 		if err != nil {
+			// ret4 never reaches a caller, so nothing would ever free it, and
+			// sequential allocation does not wrap back to it on its own.
+			if ret4 != nil {
+				i.usedIPs.Remove(*ret4)
+				i.prev4 = prev4
+			}
+
 			return nil, nil, fmt.Errorf("allocating IPv6 address: %w", err)
 		}
 	}
@@ -197,13 +202,25 @@ var ErrCouldNotAllocateIP = errors.New("failed to allocate IP")
 // already-issued addresses, and so prev is read under the lock rather than in
 // the caller's frame.
 func (i *IPAllocator) allocateNext(prev *netip.Addr, prefix *netip.Prefix) (*netip.Addr, error) {
-	return i.allocateNextExcluding(prev, prefix, nil)
-}
-
-func (i *IPAllocator) allocateNextExcluding(prev *netip.Addr, prefix *netip.Prefix, excluded []netip.Prefix) (*netip.Addr, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	return i.allocateNextLocked(prev, prefix)
+}
+
+// allocateNextLocked is [IPAllocator.allocateNext] for a caller holding i.mu.
+func (i *IPAllocator) allocateNextLocked(
+	prev *netip.Addr,
+	prefix *netip.Prefix,
+) (*netip.Addr, error) {
+	return i.allocateNextExcludingLocked(prev, prefix, nil)
+}
+
+func (i *IPAllocator) allocateNextExcludingLocked(
+	prev *netip.Addr,
+	prefix *netip.Prefix,
+	excluded []netip.Prefix,
+) (*netip.Addr, error) {
 	ret, err := i.nextExcluding(*prev, prefix, excluded)
 	if err != nil {
 		return nil, err
@@ -214,44 +231,15 @@ func (i *IPAllocator) allocateNextExcluding(prev *netip.Addr, prefix *netip.Pref
 	return ret, nil
 }
 
-func (i *IPAllocator) allocateFromPools(pools []netip.Prefix) (*netip.Addr, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-
-	for _, pool := range pools {
-		pool = pool.Masked()
-		if i.prefix4 == nil || pool.Bits() < i.prefix4.Bits() ||
-			!i.prefix4.Contains(pool.Addr()) {
-			return nil, fmt.Errorf("%w: %s", errGeneratedIPNotInPrefix, pool)
-		}
-
-		prev, ok := i.poolPrev4[pool]
-		if !ok {
-			prev = pool.Addr()
-		}
-
-		ip, err := i.nextExcluding(prev, &pool, nil)
-		if errors.Is(err, ErrCouldNotAllocateIP) {
-			continue
-		}
-
-		if err != nil {
-			return nil, err
-		}
-
-		i.poolPrev4[pool] = *ip
-
-		return ip, nil
-	}
-
-	return nil, ErrCouldNotAllocateIP
-}
-
 func (i *IPAllocator) next(prev netip.Addr, prefix *netip.Prefix) (*netip.Addr, error) {
 	return i.nextExcluding(prev, prefix, nil)
 }
 
-func (i *IPAllocator) nextExcluding(prev netip.Addr, prefix *netip.Prefix, excluded []netip.Prefix) (*netip.Addr, error) {
+func (i *IPAllocator) nextExcluding(
+	prev netip.Addr,
+	prefix *netip.Prefix,
+	excluded []netip.Prefix,
+) (*netip.Addr, error) {
 	var (
 		err error
 		ip  netip.Addr
@@ -279,54 +267,61 @@ func (i *IPAllocator) nextExcluding(prev netip.Addr, prefix *netip.Prefix, exclu
 	// starting point at random and then scans deterministically: this keeps
 	// the loop finite, so an exhausted prefix returns ErrCouldNotAllocateIP
 	// instead of re-drawing in-prefix addresses forever under i.mu.
-	start := ip
-	network, broadcast := util.GetIPPrefixEndpoints(*prefix)
+	if !prefix.Contains(ip) {
+		ip = prefix.Masked().Addr()
+	}
 
+	// The via range is a /64 the client reads as IPv4 routes mapped into
+	// IPv6, never as a node's address: start past it, and cross it whole
+	// when the walk reaches it, as one address at a time would never get
+	// across.
+	ip = pastVia(ip)
+	if !prefix.Contains(ip) {
+		ip = prefix.Masked().Addr()
+	}
+
+	start := ip
 	for {
 		blocked := false
 
 		for _, pool := range excluded {
 			if pool.Contains(ip) {
 				blocked = true
-
-				if i.strategy == types.IPAllocationStrategySequential {
-					ip = netipx.RangeOfPrefix(pool).To().Next()
-				}
-
 				break
 			}
 		}
 
-		if !blocked && prefix.Contains(ip) && ip != network && ip != broadcast && !set.Contains(ip) && !isTailscaleReservedIP(ip) {
+		network, broadcast := util.GetIPPrefixEndpoints(*prefix)
+		if !blocked && ip != network && ip != broadcast && !set.Contains(ip) &&
+			!isTailscaleReservedIP(ip) {
 			i.usedIPs.Add(ip)
 
 			return &ip, nil
 		}
 
-		if !blocked || i.strategy != types.IPAllocationStrategySequential {
-			ip = ip.Next()
+		ip = pastVia(ip.Next())
+
+		// Wrap so addresses freed behind the cursor can be reused.
+		if !prefix.Contains(ip) {
+			ip = prefix.Masked().Addr()
 		}
 
-		switch i.strategy {
-		case types.IPAllocationStrategySequential:
-			// Sequential allocation never wraps: walking past the end of
-			// the prefix means the pool is exhausted.
-			if !prefix.Contains(ip) {
-				return nil, ErrCouldNotAllocateIP
-			}
-		case types.IPAllocationStrategyRandom:
-			// Random allocation wraps within the prefix so every address is
-			// examined exactly once; returning to the start means the prefix
-			// is exhausted.
-			if !prefix.Contains(ip) {
-				ip = prefix.Masked().Addr()
-			}
-
-			if ip == start {
-				return nil, ErrCouldNotAllocateIP
-			}
+		if ip == start {
+			return nil, ErrCouldNotAllocateIP
 		}
 	}
+}
+
+// pastVia is ip, unless it is inside the via range, in which case it is
+// the first address after it. A walk that lands in the range jumps over
+// it whole; a start inside it begins past it, so the walk's termination
+// on its start still holds.
+func pastVia(ip netip.Addr) netip.Addr {
+	if r := tsaddr.TailscaleViaRange(); r.Contains(ip) {
+		return netipx.RangeOfPrefix(r).To().Next()
+	}
+
+	return ip
 }
 
 func randomNext(pfx netip.Prefix) (netip.Addr, error) {
@@ -376,6 +371,9 @@ func randomNext(pfx netip.Prefix) (netip.Addr, error) {
 	return ip, nil
 }
 
+// isTailscaleReservedIP names the single addresses no node may hold. The
+// via range is not among them: the walk jumps it whole ([pastVia]), as one
+// address at a time would never get across, so it is excluded once there.
 func isTailscaleReservedIP(ip netip.Addr) bool {
 	return tsaddr.ChromeOSVMRange().Contains(ip) ||
 		tsaddr.TailscaleServiceIP() == ip ||
@@ -383,15 +381,19 @@ func isTailscaleReservedIP(ip netip.Addr) bool {
 		(ip.Is4() && slices.ContainsFunc(reservedTailscaleIPv4Ranges, func(p netip.Prefix) bool { return p.Contains(ip) }))
 }
 
-// IPAllocationRequestForNode resolves policy constraints for a node that is
-// missing an address. A nil resolver means ordinary allocation without policy
-// pools, which keeps the database helper usable in isolation.
+// BackfillNodeIPs will take a database transaction, and
+// iterate through all of the current nodes ([types.Node]) in headscale
+// and ensure it has IP addresses according to the current
+// configuration.
+// This means that if both IPv4 and IPv6 is set in the
+// config, and some nodes are missing that type of IP,
+// it will be added.
+// If a prefix type has been removed (IPv4 or IPv6), it
+// will remove the IPs in that family from the node.
+//
+// TODO(0.33): remove with /api/v1, the only caller of State.BackfillNodeIPs.
 type IPAllocationRequestForNode func(types.NodeView) IPAllocationRequest
 
-// BackfillNodeIPs runs a database transaction that makes every node's address
-// families match the current server configuration. Missing addresses are
-// allocated using requestForNode; addresses from disabled families are
-// removed.
 func (db *HSDatabase) BackfillNodeIPs(
 	i *IPAllocator,
 	requestForNode IPAllocationRequestForNode,
@@ -414,24 +416,28 @@ func (db *HSDatabase) BackfillNodeIPs(
 		}
 
 		for _, node := range nodes {
-			log.Trace().Caller().EmbedObject(node).Msg("ip backfill check started because node found in database")
-
-			changed := false
+			log.Trace().
+				Caller().
+				EmbedObject(node).
+				Msg("ip backfill check started because node found in database")
 
 			var request IPAllocationRequest
 			if requestForNode != nil {
 				request = requestForNode(node.View())
 			}
-
+			changed := false
 			// IPv4 prefix is set, but node ip is missing, alloc
 			if i.prefix4 != nil && node.IPv4 == nil {
 				var ret4 *netip.Addr
 				if len(request.IPv4Pools) == 0 {
-					ret4, err = i.allocateNextExcluding(&i.prev4, i.prefix4, request.ExcludedIPv4Pools)
+					ret4, err = i.allocateNextExcluding(
+						&i.prev4,
+						i.prefix4,
+						request.ExcludedIPv4Pools,
+					)
 				} else {
 					ret4, err = i.allocateFromPools(request.IPv4Pools)
 				}
-
 				if err != nil {
 					return fmt.Errorf("allocating IPv4 for node(%d): %w", node.ID, err)
 				}
@@ -439,7 +445,15 @@ func (db *HSDatabase) BackfillNodeIPs(
 				node.IPv4 = ret4
 				changed = true
 
-				ret = append(ret, fmt.Sprintf("assigned IPv4 %q to Node(%d) %q", ret4.String(), node.ID, node.Hostname))
+				ret = append(
+					ret,
+					fmt.Sprintf(
+						"assigned IPv4 %q to Node(%d) %q",
+						ret4.String(),
+						node.ID,
+						node.Hostname,
+					),
+				)
 			}
 
 			// IPv6 prefix is set, but node ip is missing, alloc
@@ -452,19 +466,43 @@ func (db *HSDatabase) BackfillNodeIPs(
 				node.IPv6 = ret6
 				changed = true
 
-				ret = append(ret, fmt.Sprintf("assigned IPv6 %q to Node(%d) %q", ret6.String(), node.ID, node.Hostname))
+				ret = append(
+					ret,
+					fmt.Sprintf(
+						"assigned IPv6 %q to Node(%d) %q",
+						ret6.String(),
+						node.ID,
+						node.Hostname,
+					),
+				)
 			}
 
 			// IPv4 prefix is not set, but node has IP, remove
 			if i.prefix4 == nil && node.IPv4 != nil {
-				ret = append(ret, fmt.Sprintf("removing IPv4 %q from Node(%d) %q", node.IPv4.String(), node.ID, node.Hostname))
+				ret = append(
+					ret,
+					fmt.Sprintf(
+						"removing IPv4 %q from Node(%d) %q",
+						node.IPv4.String(),
+						node.ID,
+						node.Hostname,
+					),
+				)
 				node.IPv4 = nil
 				changed = true
 			}
 
 			// IPv6 prefix is not set, but node has IP, remove
 			if i.prefix6 == nil && node.IPv6 != nil {
-				ret = append(ret, fmt.Sprintf("removing IPv6 %q from Node(%d) %q", node.IPv6.String(), node.ID, node.Hostname))
+				ret = append(
+					ret,
+					fmt.Sprintf(
+						"removing IPv6 %q from Node(%d) %q",
+						node.IPv6.String(),
+						node.ID,
+						node.Hostname,
+					),
+				)
 				node.IPv6 = nil
 				changed = true
 			}
@@ -475,7 +513,11 @@ func (db *HSDatabase) BackfillNodeIPs(
 				// zero values, but we DO want to update IPv4/IPv6 to nil when removing them.
 				err := tx.Model(node).Select("ipv4", "ipv6").Updates(node).Error
 				if err != nil {
-					return fmt.Errorf("saving node(%d) after adding IPs: %w", node.ID, err)
+					return fmt.Errorf(
+						"saving node(%d) after adding IPs: %w",
+						node.ID,
+						err,
+					)
 				}
 			}
 		}
@@ -486,6 +528,16 @@ func (db *HSDatabase) BackfillNodeIPs(
 	return ret, err
 }
 
+// InUseForTesting reports whether ip is handed out.
+func (i *IPAllocator) InUseForTesting(ip netip.Addr) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	set, err := i.usedIPs.IPSet()
+
+	return err == nil && set.Contains(ip)
+}
+
 func (i *IPAllocator) FreeIPs(ips []netip.Addr) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -493,4 +545,60 @@ func (i *IPAllocator) FreeIPs(ips []netip.Addr) {
 	for _, ip := range ips {
 		i.usedIPs.Remove(ip)
 	}
+}
+
+var reservedTailscaleIPv4Ranges = []netip.Prefix{
+	netip.MustParsePrefix("100.100.0.0/24"),
+	netip.MustParsePrefix("100.100.100.0/24"),
+	netip.MustParsePrefix("100.101.102.103/32"),
+}
+
+func (i *IPAllocator) allocateFromPoolsLocked(
+	pools []netip.Prefix,
+) (*netip.Addr, error) {
+	for _, pool := range pools {
+		pool = pool.Masked()
+		if i.prefix4 == nil || pool.Bits() < i.prefix4.Bits() ||
+			!i.prefix4.Contains(pool.Addr()) {
+			return nil, fmt.Errorf("%w: %s", errGeneratedIPNotInPrefix, pool)
+		}
+
+		prev, ok := i.poolPrev4[pool]
+		if !ok {
+			prev = pool.Addr()
+		}
+
+		ip, err := i.nextExcluding(prev, &pool, nil)
+		if errors.Is(err, ErrCouldNotAllocateIP) {
+			continue
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		i.poolPrev4[pool] = *ip
+
+		return ip, nil
+	}
+
+	return nil, ErrCouldNotAllocateIP
+}
+
+func (i *IPAllocator) allocateNextExcluding(
+	prev *netip.Addr,
+	prefix *netip.Prefix,
+	excluded []netip.Prefix,
+) (*netip.Addr, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	return i.allocateNextExcludingLocked(prev, prefix, excluded)
+}
+
+func (i *IPAllocator) allocateFromPools(pools []netip.Prefix) (*netip.Addr, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	return i.allocateFromPoolsLocked(pools)
 }

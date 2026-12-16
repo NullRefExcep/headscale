@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -21,6 +23,17 @@ type AuthProvider interface {
 	AuthHandler(w http.ResponseWriter, r *http.Request)
 	RegisterURL(authID types.AuthID) string
 	AuthURL(authID types.AuthID) string
+}
+
+func authAdmissionError(err error) HTTPError {
+	switch {
+	case errors.Is(err, types.ErrRegistrationPayloadTooLarge):
+		return NewHTTPError(http.StatusRequestEntityTooLarge, err.Error(), err)
+	case errors.Is(err, state.ErrAuthCacheFull), errors.Is(err, state.ErrAuthCacheClosed):
+		return NewHTTPError(http.StatusServiceUnavailable, "cannot start authentication; retry later", err)
+	default:
+		return NewHTTPError(http.StatusInternalServerError, "cannot start authentication", err)
+	}
 }
 
 // machineKeyMismatch fails closed when a node looked up by NodeKey was started
@@ -40,6 +53,20 @@ func (h *Headscale) handleRegister(
 	req tailcfg.RegisterRequest,
 	machineKey key.MachinePublic,
 ) (*tailcfg.RegisterResponse, error) {
+	// Every path below may store the client's expiry and send it to peers.
+	expiry, err := types.ValidateExpiry(req.Expiry)
+	if err != nil {
+		return nil, NewHTTPError(http.StatusBadRequest, err.Error(), err)
+	}
+
+	req.Expiry = expiry
+
+	// Clients send the key as it was typed or pasted, and show no error
+	// when it is refused.
+	if req.Auth != nil {
+		req.Auth.AuthKey = strings.TrimSpace(req.Auth.AuthKey)
+	}
+
 	// Check for logout/expiry FIRST, before checking auth key.
 	// Tailscale clients may send logout requests with BOTH a past expiry AND an auth key.
 	// A past expiry takes precedence - it's a logout regardless of other fields.
@@ -70,6 +97,10 @@ func (h *Headscale) handleRegister(
 			log.Warn().
 				Str("node.key", req.NodeKey.ShortString()).
 				Msg("Logout attempt but node not found in NodeStore")
+
+			// A client sends its auth key with a logout. Going on would spend
+			// it to register the device an admin just deleted.
+			return &tailcfg.RegisterResponse{NodeKeyExpired: true}, nil
 		}
 	}
 
@@ -124,7 +155,7 @@ func (h *Headscale) handleRegister(
 	// node has already started the registration process and we should wait for
 	// it to finish the original registration.
 	if req.Followup != "" {
-		return h.waitForFollowup(ctx, req, machineKey)
+		return h.waitForFollowup(ctx, req.Followup, registrationDataFromRequest(req, machineKey))
 	}
 
 	// Pre authenticated keys are handled slightly different than interactive
@@ -173,31 +204,47 @@ func (h *Headscale) handleLogout(
 	// The expiry check below will handle the logout logic.
 
 	// If the node is expired and this is not a re-authentication attempt,
-	// force the client to re-authenticate.
+	// force the client to re-authenticate. An ephemeral node logging out is
+	// deleted below instead, expired or not.
 	// TODO(kradalby): I wonder if this is a path we ever hit?
-	if node.IsExpired() {
+	logout := !req.Expiry.IsZero() && req.Expiry.Before(time.Now())
+	if node.IsExpired() && (!logout || !node.IsEphemeral()) {
 		log.Trace().
 			EmbedObject(node).
-			Interface("reg.req", req).
+			Interface("reg.req", registerRequestForLog(req)).
 			Bool("unexpected", true).
 			Msg("Node key expired, forcing re-authentication")
 
+		// Expiry does not change the machine's approval.
 		return &tailcfg.RegisterResponse{
 			NodeKeyExpired:    true,
-			MachineAuthorized: false,
+			MachineAuthorized: node.Approved(),
 			AuthURL:           "", // Client will need to re-authenticate
 		}, nil
 	}
 
-	// If we get here, the node is not currently expired, and not trying to
-	// do an auth.
+	// If we get here, the node is not currently expired (or is ephemeral
+	// and logging out), and not trying to do an auth.
 	// The node is likely logging out, but before we run that logic, we will validate
 	// that the node is not attempting to tamper/extend their expiry.
 	// If it is not, we will expire the node or in the case of an ephemeral node, delete it.
 
-	// The client is trying to extend their key, this is not allowed.
+	// A client may bring its expiry forward, as `tailscale debug set-expire`
+	// does and Tailscale SaaS stores, which turns expiry on for a node without
+	// one. It may not push the expiry back.
 	if req.Expiry.After(time.Now()) {
-		return nil, NewHTTPError(http.StatusBadRequest, "extending key is not allowed", nil)
+		updatedNode, c, err := h.state.BringNodeExpiryForward(node.ID(), req.NodeKey, req.Expiry)
+		h.Change(c)
+
+		if errors.Is(err, state.ErrExpiryExtension) {
+			return nil, NewHTTPError(http.StatusBadRequest, "extending key is not allowed", nil)
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("setting node expiry: %w", err)
+		}
+
+		return nodeToRegisterResponse(updatedNode), nil
 	}
 
 	// If the request expiry is in the past, we consider it a logout.
@@ -214,41 +261,16 @@ func (h *Headscale) handleLogout(
 			log.Info().
 				EmbedObject(node).
 				Msg("Deleting ephemeral node during logout")
-
-			changes, err := h.state.DeleteNode(node)
-			h.Change(changes...)
-
-			if err != nil {
-				return nil, fmt.Errorf("deleting ephemeral node: %w", err)
-			}
-
-			return &tailcfg.RegisterResponse{
-				NodeKeyExpired:    true,
-				MachineAuthorized: false,
-			}, nil
+		} else {
+			log.Debug().
+				EmbedObject(node).
+				Msg("Node is not ephemeral, setting expiry instead of deleting")
 		}
-
-		log.Debug().
-			EmbedObject(node).
-			Msg("Node is not ephemeral, setting expiry instead of deleting")
 	}
 
-	// Tagged nodes have key expiry permanently disabled (they are owned by
-	// their tags, not a user, and never expire - KB 1068). Logging one out has
-	// no expiry semantics, so do not stamp an expiry on it: doing so leaves the
-	// node IsExpired() forever and it can never re-authenticate (#3371). The
-	// admin path `headscale nodes expire` remains free to set a deliberate
-	// expiry via SetNodeExpiry; only the logout path is guarded here.
-	if node.IsTagged() {
-		log.Debug().
-			EmbedObject(node).
-			Msg("Tagged node logout: not stamping expiry (tagged nodes never expire)")
-
-		return nodeToRegisterResponse(node), nil
-	}
-
-	// Update the internal state with the nodes new expiry, meaning it is
-	// logged out.
+	// Log the node out: an ephemeral node is deleted, any other gets the new
+	// expiry. A tagged node is expired too, as on Tailscale SaaS; a valid
+	// key under a new node key brings it back (#3371).
 	//
 	// Clamp the client-supplied value to now: Tailscale sends the
 	// sentinel time.Unix(123, 0) on logout (controlclient/direct.go),
@@ -260,11 +282,26 @@ func (h *Headscale) handleLogout(
 		expiry = now
 	}
 
-	updatedNode, c, err := h.state.SetNodeExpiry(node.ID(), &expiry)
-	h.Change(c)
+	updatedNode, changes, err := h.state.LogoutNode(node, expiry)
+	h.Change(changes...)
+
+	// The machine registered again, or was deleted, since node was read: the
+	// key this logout names is gone, as when no node holds it.
+	if errors.Is(err, state.ErrNodeKeyNotCurrent) || errors.Is(err, state.ErrNodeNotInNodeStore) {
+		return &tailcfg.RegisterResponse{NodeKeyExpired: true}, nil
+	}
 
 	if err != nil {
-		return nil, fmt.Errorf("setting node expiry: %w", err)
+		return nil, fmt.Errorf("logging out node: %w", err)
+	}
+
+	// An ephemeral node is deleted. It was authorised to log out; Tailscale
+	// answers so too.
+	if !updatedNode.Valid() {
+		return &tailcfg.RegisterResponse{
+			NodeKeyExpired:    true,
+			MachineAuthorized: node.Approved(),
+		}, nil
 	}
 
 	return nodeToRegisterResponse(updatedNode), nil
@@ -280,10 +317,7 @@ func nodeToRegisterResponse(node types.NodeView) *tailcfg.RegisterResponse {
 	resp := &tailcfg.RegisterResponse{
 		NodeKeyExpired: node.IsExpired(),
 
-		// Headscale does not implement the concept of machine authorization
-		// so we always return true here.
-		// Revisit this if #2176 gets implemented.
-		MachineAuthorized: true,
+		MachineAuthorized: node.Approved(),
 	}
 
 	// For tagged nodes, use the [types.TaggedDevices] special user
@@ -299,14 +333,23 @@ func nodeToRegisterResponse(node types.NodeView) *tailcfg.RegisterResponse {
 	return resp
 }
 
+const maxFollowupURLLength = 2048
+
+var errFollowupUnparsable = errors.New("followup URL does not parse")
+
 func (h *Headscale) waitForFollowup(
 	ctx context.Context,
-	req tailcfg.RegisterRequest,
-	machineKey key.MachinePublic,
+	followup string,
+	regData *types.RegistrationData,
 ) (*tailcfg.RegisterResponse, error) {
-	fu, err := url.Parse(req.Followup)
+	if len(followup) > maxFollowupURLLength {
+		return nil, NewHTTPError(http.StatusUnauthorized, "followup URL too long", nil)
+	}
+
+	fu, err := url.Parse(followup)
 	if err != nil {
-		return nil, NewHTTPError(http.StatusUnauthorized, "invalid followup URL", err)
+		// Every parse error may quote the URL, and the URL holds the auth ID.
+		return nil, NewHTTPError(http.StatusUnauthorized, "invalid followup URL", errFollowupUnparsable)
 	}
 
 	followupReg, err := types.AuthIDFromString(strings.ReplaceAll(fu.Path, "/register/", ""))
@@ -314,91 +357,146 @@ func (h *Headscale) waitForFollowup(
 		return nil, NewHTTPError(http.StatusUnauthorized, "invalid registration ID", err)
 	}
 
-	if reg, ok := h.state.GetAuthCacheEntry(followupReg); ok {
-		var verdict types.AuthVerdict
+	if reg, ok := h.state.GetAuthCacheEntryForFollowup(followupReg); ok {
+		// The followup poll is only authenticated by the auth ID in the
+		// URL, so fail closed unless the Noise session asking for the
+		// result was started with the same machine key that opened the
+		// registration. Check before waiting: another machine must neither
+		// read the owner's identity nor displace its waiting follow-up.
+		// [State.HandleNodeFromAuthPath] builds the node from this cached
+		// [types.RegistrationData.MachineKey]. [Headscale.handleRegister]
+		// and [Headscale.handleLogout] apply the same check.
+		if !reg.IsRegistration() || reg.RegistrationData().MachineKey != regData.MachineKey {
+			return nil, NewHTTPError(
+				http.StatusUnauthorized,
+				"registration was opened by a different machine key",
+				nil,
+			)
+		}
+
 		select {
 		// Prefer a completed registration even if the context has also
 		// expired. When both are ready, a plain select picks at random and
 		// would discard a successful registration as a spurious timeout
 		// (issue #3385).
-		case verdict = <-reg.WaitForAuth():
+		case <-reg.WaitForAuth():
 		default:
+			superseded := reg.Park()
+
 			select {
 			case <-ctx.Done():
 				return nil, NewHTTPError(http.StatusUnauthorized, "registration timed out", ctx.Err())
-			case verdict = <-reg.WaitForAuth():
+			case <-superseded:
+				// tailscaled keeps one follow-up in flight, so only a request
+				// it already abandoned is displaced.
+				return nil, NewHTTPError(
+					http.StatusConflict, "superseded by a newer followup request", nil,
+				)
+			case <-reg.WaitForAuth():
 			}
+		}
+
+		verdict := reg.Verdict()
+
+		// A rejected registration is answered with its reason: the client
+		// shows the error to the user and ends the login attempt, as it
+		// does on Tailscale SaaS. A new auth URL would wait on an answer
+		// that was already given.
+		if errors.Is(verdict.Err, state.ErrAuthRequestRejected) {
+			return &tailcfg.RegisterResponse{Error: verdict.Err.Error()}, nil
 		}
 
 		if verdict.Accept() {
 			if !verdict.Node.Valid() {
 				// registration is expired in the cache, instruct the client to try a new registration
-				return h.reqToNewRegisterResponse(req, machineKey)
+				return h.reqToNewRegisterResponse(regData)
 			}
 
-			// The followup poll is only authenticated by the auth ID in the
-			// URL, so fail closed unless the Noise session asking for the
-			// result was started with the same machine key that opened the
-			// registration. [State.HandleNodeFromAuthPath] resolves the node
-			// from the cached [types.RegistrationData.MachineKey], so the two
-			// match on the normal path. [Headscale.handleRegister] and
-			// [Headscale.handleLogout] apply the same check.
-			err := machineKeyMismatch(verdict.Node, machineKey)
-			if err != nil {
-				return nil, err
+			// The verdict is as old as the approval; the node may have been
+			// deleted or expired since, which the client's first map
+			// request would find.
+			node, ok := h.state.GetNodeByID(verdict.Node.ID())
+			if !ok || node.IsExpired() {
+				return h.reqToNewRegisterResponse(regData)
 			}
 
-			return nodeToRegisterResponse(verdict.Node), nil
+			return nodeToRegisterResponse(node), nil
 		}
 	}
 
 	// if the follow-up registration isn't found anymore, instruct the client to try a new registration
-	return h.reqToNewRegisterResponse(req, machineKey)
+	return h.reqToNewRegisterResponse(regData)
 }
 
 // reqToNewRegisterResponse refreshes the registration flow by creating a new
 // registration ID and returning the corresponding [tailcfg.RegisterResponse.AuthURL]
 // so the client can restart the authentication process.
 func (h *Headscale) reqToNewRegisterResponse(
-	req tailcfg.RegisterRequest,
-	machineKey key.MachinePublic,
+	regData *types.RegistrationData,
 ) (*tailcfg.RegisterResponse, error) {
 	newAuthID, err := types.NewAuthID()
 	if err != nil {
 		return nil, NewHTTPError(http.StatusInternalServerError, "failed to generate registration ID", err)
 	}
 
-	authRegReq := types.NewRegisterAuthRequest(
-		registrationDataFromRequest(req, machineKey),
-	)
+	authRegReq := types.NewRegisterAuthRequest(regData)
 
-	log.Info().Msgf("new followup node registration using auth id: %s", newAuthID)
-	h.state.SetAuthCacheEntry(newAuthID, authRegReq)
+	log.Info().Msgf("new followup node registration using auth id: %s", newAuthID.Hidden())
+
+	err = h.state.SetAuthCacheEntry(newAuthID, authRegReq)
+	if err != nil {
+		return nil, authAdmissionError(err)
+	}
 
 	return &tailcfg.RegisterResponse{
 		AuthURL: h.authProvider.RegisterURL(newAuthID),
 	}, nil
 }
 
-// registrationDataFromRequest builds the [types.RegistrationData] payload stored
-// in the auth cache for a pending registration. The original [tailcfg.Hostinfo] is
-// retained so that consumers (auth callback, observability) see the
-// fields the client originally announced; the bounded-LRU cap on the
-// cache is what bounds the unauthenticated cache-fill DoS surface.
+// registerRequestForLog is req without what lets a reader of the log act as
+// the node: the auth key, an OAuth token, and the auth ID in the follow-up
+// URL, each cut to its kind as the request log cuts a secret.
+func registerRequestForLog(req tailcfg.RegisterRequest) tailcfg.RegisterRequest {
+	if req.Auth != nil {
+		authKey := types.HideSecrets(req.Auth.AuthKey)
+		if authKey == req.Auth.AuthKey && authKey != "" {
+			authKey = "***" // a key of the old form has no kind
+		}
+
+		req.Auth = &tailcfg.RegisterResponseAuth{AuthKey: authKey}
+	}
+
+	req.Followup = types.HideSecrets(req.Followup)
+
+	return req
+}
+
+// registrationDataFromRequest keeps only auth and confirmation metadata;
+// operational metadata arrives with the node's first MapRequest.
 func registrationDataFromRequest(
 	req tailcfg.RegisterRequest,
 	machineKey key.MachinePublic,
 ) *types.RegistrationData {
-	var hostname string
+	var (
+		hostname string
+		hostinfo *tailcfg.Hostinfo
+	)
+
 	if req.Hostinfo != nil {
 		hostname = req.Hostinfo.Hostname
+
+		hostinfo = &tailcfg.Hostinfo{
+			Hostname:    hostname,
+			OS:          req.Hostinfo.OS,
+			RequestTags: slices.Clone(req.Hostinfo.RequestTags),
+		}
 	}
 
 	regData := &types.RegistrationData{
 		MachineKey: machineKey,
 		NodeKey:    req.NodeKey,
 		Hostname:   hostname,
-		Hostinfo:   req.Hostinfo,
+		Hostinfo:   hostinfo,
 	}
 
 	if !req.Expiry.IsZero() {
@@ -417,8 +515,25 @@ func (h *Headscale) handleRegisterWithAuthKey(
 		req,
 		machineKey,
 	)
+
+	// A client that leaves before its first poll ends no session to arm this.
+	// Before the error check: a failed policy refresh returns the saved node.
+	if node.Valid() && node.IsEphemeral() {
+		h.ephemeralGC.Schedule(node.ID(), h.cfg.Node.Ephemeral.InactivityTimeout)
+	}
+
 	if err != nil {
 		h.Change(changed)
+
+		if errors.Is(err, state.ErrNodeKeyExpired) {
+			existing, ok := h.state.GetNodeByNodeKey(req.NodeKey)
+			approved := ok && existing.MachineKey() == machineKey && existing.Approved()
+
+			return &tailcfg.RegisterResponse{
+				NodeKeyExpired:    true,
+				MachineAuthorized: approved,
+			}, nil
+		}
 
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, NewHTTPError(http.StatusUnauthorized, "invalid pre auth key", nil)
@@ -426,6 +541,11 @@ func (h *Headscale) handleRegisterWithAuthKey(
 
 		if perr, ok := errors.AsType[types.PAKError](err); ok {
 			return nil, NewHTTPError(http.StatusUnauthorized, perr.Error(), nil)
+		}
+
+		// The client shows this text to the user as it is.
+		if errors.Is(err, state.ErrRequestedTagsInvalidOrNotPermitted) {
+			return nil, NewHTTPError(http.StatusBadRequest, err.Error(), nil)
 		}
 
 		return nil, err
@@ -437,30 +557,10 @@ func (h *Headscale) handleRegisterWithAuthKey(
 		return nil, nil //nolint:nilnil // intentional: no node to return when ephemeral deleted
 	}
 
-	// This is a bit of a back and forth, but we have a bit of a chicken and egg
-	// dependency here.
-	// Because the way the policy manager works, we need to have the node
-	// in the database, then add it to the policy manager and then we can
-	// approve the route. This means we get this dance where the node is
-	// first added to the database, then we add it to the policy manager via
-	// nodesChangedHook and then we can auto approve the routes.
-	// As that only approves the struct object, we need to save it again and
-	// ensure we send an update.
-	// This works, but might be another good candidate for doing some sort of
-	// eventbus.
-	// TODO(kradalby): This needs to be ran as part of the batcher maybe?
-	// now since we dont update the node/pol here anymore
-	routesChange, err := h.state.AutoApproveRoutes(node)
-
-	// Send both changes. Empty changes are ignored by Change().
-	h.Change(changed, routesChange)
-
-	if err != nil {
-		return nil, fmt.Errorf("auto approving routes: %w", err)
-	}
+	h.Change(changed)
 
 	resp := &tailcfg.RegisterResponse{
-		MachineAuthorized: true,
+		MachineAuthorized: node.Approved(),
 		NodeKeyExpired:    node.IsExpired(),
 		User:              node.Owner().TailscaleUser(),
 		Login:             node.Owner().TailscaleLogin(),
@@ -469,7 +569,7 @@ func (h *Headscale) handleRegisterWithAuthKey(
 	log.Trace().
 		Caller().
 		Interface("reg.resp", resp).
-		Interface("reg.req", req).
+		Interface("reg.req", registerRequestForLog(req)).
 		EmbedObject(node).
 		Msg("RegisterResponse")
 
@@ -501,9 +601,12 @@ func (h *Headscale) handleRegisterInteractive(
 		registrationDataFromRequest(req, machineKey),
 	)
 
-	h.state.SetAuthCacheEntry(authID, authRegReq)
+	err = h.state.SetAuthCacheEntry(authID, authRegReq)
+	if err != nil {
+		return nil, authAdmissionError(err)
+	}
 
-	log.Info().Msgf("starting node registration using auth id: %s", authID)
+	log.Info().Msgf("starting node registration using auth id: %s", authID.Hidden())
 
 	return &tailcfg.RegisterResponse{
 		AuthURL: h.authProvider.RegisterURL(authID),

@@ -1,15 +1,36 @@
 package types
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/juanfont/headscale/hscontrol/util"
 )
 
 // ErrConfig is a sentinel matching any *ConfigError. Callers can do
 // errors.Is(err, types.ErrConfig) to detect "this came from config
 // validation" without caring which rule triggered.
 var ErrConfig = errors.New("headscale: config validation")
+
+// ExitConfig is EX_CONFIG from sysexits.h. serve exits with it when its
+// configuration is the cause, which a restart with the same inputs cannot
+// fix, so the systemd units set RestartPreventExitStatus to it.
+const ExitConfig = 78
+
+// ServeExitCode is how serve exits on err, file being the configuration
+// file it loaded: ExitConfig when serve stops on what that configuration
+// says; 1 otherwise. Without a file, the one expected may be on a mount not
+// yet up, and a database, a port or a file the configuration names may yet
+// become available, so systemd keeps retrying those.
+func ServeExitCode(file string, err error) int {
+	if file != "" && errors.Is(err, ErrConfig) {
+		return ExitConfig
+	}
+
+	return 1
+}
 
 // ConfigError is a structured config-validation error. Pointer receivers
 // throughout, following the stdlib convention (*net.OpError,
@@ -113,47 +134,17 @@ func formatKVValue(v any) string {
 		return `""`
 	case string:
 		return fmt.Sprintf("%q", x)
+	case []any, map[string]any:
+		// A value as decoding found it, shown as JSON.
+		b, err := json.Marshal(x)
+		if err == nil {
+			return string(b)
+		}
+
+		return fmt.Sprintf("%v", x)
 	default:
 		return fmt.Sprintf("%v", x)
 	}
-}
-
-// configValidator collects ConfigError values so an operator sees every
-// problem at once instead of fixing them one startup attempt at a time.
-// Zero value is ready to use.
-type configValidator struct {
-	errs []error
-}
-
-// Add records a structured rule violation.
-func (v *configValidator) Add(e *ConfigError) {
-	v.errs = append(v.errs, e)
-}
-
-// AddErr records any error (e.g. one returned by a sub-builder helper).
-// Useful when wrapping fmt.Errorf("..."): %w results that already carry
-// their own wrap.
-func (v *configValidator) AddErr(err error) {
-	if err == nil {
-		return
-	}
-
-	v.errs = append(v.errs, err)
-}
-
-// HasErrors reports whether any rule has triggered.
-func (v *configValidator) HasErrors() bool { return len(v.errs) > 0 }
-
-// Err returns nil if no rules triggered, otherwise the joined error.
-// errors.Join's wrapper exposes Unwrap() []error, so errors.Is and
-// errors.As walk every branch — sentinel matching and type extraction
-// work uniformly across single and joined results.
-func (v *configValidator) Err() error {
-	if len(v.errs) == 0 {
-		return nil
-	}
-
-	return errors.Join(v.errs...)
 }
 
 // ConfigErrors walks an error tree (single Unwrap and multi-Unwrap) and
@@ -167,7 +158,7 @@ func (v *configValidator) Err() error {
 func ConfigErrors(err error) []*ConfigError {
 	var out []*ConfigError
 
-	walkErrTree(err, func(e error) {
+	util.WalkErrTree(err, func(e error) {
 		// Direct type assertion is intentional: errors.As walks the
 		// Unwrap chain, which would double-count a *ConfigError once at
 		// the wrapper and again at the wrapped node we recurse into.
@@ -177,25 +168,4 @@ func ConfigErrors(err error) []*ConfigError {
 	})
 
 	return out
-}
-
-func walkErrTree(err error, fn func(error)) {
-	if err == nil {
-		return
-	}
-
-	fn(err)
-
-	// Type-switch on err itself, not the chain: we want to know whether
-	// THIS error exposes Unwrap() error or Unwrap() []error so we can
-	// pick the right traversal. errors.As would jump past the head and
-	// confuse the walk (e.g. a join inside a single-Unwrap chain).
-	switch x := err.(type) { //nolint:errorlint // see comment above
-	case interface{ Unwrap() error }:
-		walkErrTree(x.Unwrap(), fn)
-	case interface{ Unwrap() []error }:
-		for _, b := range x.Unwrap() {
-			walkErrTree(b, fn)
-		}
-	}
 }

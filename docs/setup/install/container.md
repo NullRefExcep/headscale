@@ -24,8 +24,21 @@ Registry](https://github.com/juanfont/headscale/pkgs/container/headscale). The c
     cd ./headscale
     ```
 
-1. Download the example configuration for your chosen version and save it as: `$(pwd)/config/config.yaml`. Adjust the
-   configuration to suit your local environment. See [Configuration](../../ref/configuration.md) for details.
+1. Write a configuration to `./config/config.yaml`. `server_url`, the URL clients reach headscale at, is the only key
+   without a default, so one line is a configuration:
+
+    ```shell
+    echo 'server_url: https://headscale.example.com' > ./config/config.yaml
+    ```
+
+    Or write the example configuration of your chosen version, every key with its default and documentation, and set
+    `server_url` in it. See [Configuration](../../ref/configuration.md) for details.
+
+    ```shell
+    docker run --rm headscale/headscale:<VERSION> generate config > ./config/config.yaml
+    ```
+
+    The published port 9090 serves `/metrics` only with `metrics_listen_addr: 0.0.0.0:9090` in the configuration.
 
 1. Start headscale from within the previously created `./headscale` directory:
 
@@ -40,12 +53,15 @@ Registry](https://github.com/juanfont/headscale/pkgs/container/headscale). The c
       --volume "$(pwd)/lib:/var/lib/headscale" \
       --publish 127.0.0.1:8080:8080 \
       --publish 127.0.0.1:9090:9090 \
-      --health-cmd "CMD headscale health" \
       docker.io/headscale/headscale:<VERSION> \
       serve
     ```
 
     Note: use `0.0.0.0:8080:8080` instead of `127.0.0.1:8080:8080` if you want to expose the container externally.
+
+    The image has no shell, and `docker run --health-cmd` always runs its check in one, so it cannot check the
+    container. Use the healthcheck of the `docker-compose` example below, which runs `headscale debug health` directly,
+    or probe `http://127.0.0.1:8080/health` from outside.
 
     This command mounts the local directories inside the container, forwards port 8080 and 9090 out of the container so
     the headscale instance becomes available and then detaches so headscale runs in the background.
@@ -71,7 +87,7 @@ Registry](https://github.com/juanfont/headscale/pkgs/container/headscale). The c
           - <HEADSCALE_PATH>/lib:/var/lib/headscale
         command: serve
         healthcheck:
-            test: ["CMD", "headscale", "health"]
+            test: ["CMD", "headscale", "debug", "health"]
     ```
 
 1. Verify headscale is running:
@@ -93,6 +109,9 @@ Registry](https://github.com/juanfont/headscale/pkgs/container/headscale). The c
     ```shell
     curl http://127.0.0.1:8080/health
     ```
+
+    `/health` is for liveness. `/ready` answers 503 while headscale starts or
+    drains, for a readiness probe or a load balancer.
 
 Continue on the [getting started page](../../usage/getting-started.md) to register your first machine.
 

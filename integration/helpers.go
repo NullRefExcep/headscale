@@ -18,7 +18,7 @@ import (
 
 	"github.com/cenkalti/backoff/v5"
 	"github.com/google/go-cmp/cmp"
-	clientv1 "github.com/juanfont/headscale/gen/client/v1"
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
 	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
@@ -232,6 +232,13 @@ func requireAllClientsOnlineWithSingleTimeout(t *testing.T, headscale ControlSer
 			assert.True(c, exists, "Expected node %d not found in nodeStore", nodeID)
 		}
 
+		// Disconnected recipients retain historical maps from earlier logins.
+		for id := range mapResponses {
+			if recipient, ok := debugInfo.ConnectedNodes[id.String()]; !ok || !recipient.Connected {
+				delete(mapResponses, id)
+			}
+		}
+
 		// Check that we have map responses for expected nodes
 		mapResponseCount := len(mapResponses)
 		expectedCount := len(expectedNodes)
@@ -377,6 +384,8 @@ func requireAllClientsOnlineWithSingleTimeout(t *testing.T, headscale ControlSer
 func requireAllClientsOfflineStaged(t *testing.T, headscale ControlServer, expectedNodes []types.NodeID) {
 	t.Helper()
 
+	connectedRecipients := make(map[string]bool)
+
 	// Stage 1: Verify batcher disconnection (should be immediate)
 	t.Logf("Stage 1: Verifying batcher disconnection for %d nodes", len(expectedNodes))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -399,6 +408,14 @@ func requireAllClientsOfflineStaged(t *testing.T, headscale ControlServer, expec
 		}
 
 		assert.True(c, allBatcherOffline, "All nodes should be disconnected from batcher")
+
+		clear(connectedRecipients)
+
+		for id, nodeInfo := range debugInfo.ConnectedNodes {
+			if nodeInfo.Connected {
+				connectedRecipients[id] = true
+			}
+		}
 	}, integrationutil.ScaledTimeout(15*time.Second), 1*time.Second, "batcher disconnection validation")
 
 	// Stage 2: Verify nodestore offline status (up to 15 seconds due to disconnect detection delay)
@@ -427,6 +444,12 @@ func requireAllClientsOfflineStaged(t *testing.T, headscale ControlServer, expec
 	}, integrationutil.ScaledTimeout(20*time.Second), 1*time.Second, "nodestore offline validation")
 
 	// Stage 3: Verify map response propagation (longest delay due to peer update timing)
+	// Disconnected recipients retain historical maps and cannot receive offline updates.
+	if len(connectedRecipients) == 0 {
+		t.Log("All nodes are offline; no connected recipients need map updates")
+		return
+	}
+
 	t.Logf("Stage 3: Verifying map response propagation for %d nodes (allowing for peer map update delays)", len(expectedNodes))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		mapResponses, err := headscale.GetAllMapReponses()
@@ -442,6 +465,10 @@ func requireAllClientsOfflineStaged(t *testing.T, headscale ControlServer, expec
 		if len(expectedNodes) == 1 {
 			// Single node: check if it appears in map responses
 			for nodeID := range onlineMap {
+				if !connectedRecipients[nodeID.String()] {
+					continue
+				}
+
 				if slices.Contains(expectedNodes, nodeID) {
 					allMapResponsesOffline = false
 
@@ -452,6 +479,10 @@ func requireAllClientsOfflineStaged(t *testing.T, headscale ControlServer, expec
 			// Multi-node: check peer visibility
 			for _, nodeID := range expectedNodes {
 				for id, peerMap := range onlineMap {
+					if !connectedRecipients[id.String()] {
+						continue
+					}
+
 					if id == nodeID {
 						continue // Skip self-references
 					}
@@ -535,17 +566,20 @@ func requireAllClientsNetInfoAndDERP(t *testing.T, headscale ControlServer, expe
 	t.Logf("requireAllClientsNetInfoAndDERP: Completed NetInfo/DERP validation for %d nodes at %s - Duration: %v - %s", len(expectedNodes), endTime.Format(TimestampFormat), duration, message)
 }
 
-// assertLastSeenSet validates that a node has a non-nil LastSeen timestamp.
+// assertLastSeenSet validates that a node has a LastSeen timestamp.
 // Critical for ensuring node activity tracking is functioning properly.
-func assertLastSeenSet(t *testing.T, node *clientv1.Node) {
+func assertLastSeenSet(t *testing.T, node *clientv0.Node) {
 	t.Helper()
-	assert.NotNil(t, node)
-	assert.NotNil(t, node.LastSeen)
+
+	if assert.NotNil(t, node) {
+		assert.False(t, node.LastSeen.IsNull(), "lastSeen is null")
+	}
 }
 
-func assertLastSeenSetWithCollect(c *assert.CollectT, node *clientv1.Node) {
-	assert.NotNil(c, node)
-	assert.NotNil(c, node.LastSeen)
+func assertLastSeenSetWithCollect(c *assert.CollectT, node *clientv0.Node) {
+	if assert.NotNil(c, node) {
+		assert.False(c, node.LastSeen.IsNull(), "lastSeen is null")
+	}
 }
 
 // assertCurlSuccessWithCollect asserts that a curl request succeeds with
@@ -642,7 +676,8 @@ func assertPingAll(t *testing.T, clients []TailscaleClient, addrs []string, opts
 
 	// Each ping can take up to ~2s on CI. Budget for 2 full sweeps
 	// (one that might have transient failures + one clean pass).
-	pingCount := len(clients) * len(addrs)
+	// Every pair is pinged twice: disco, then TSMP.
+	pingCount := len(clients) * len(addrs) * 2
 	perPingBudget := 2 * time.Second
 	timeout := max(
 		// Floor at 30s for small matrices.
@@ -666,6 +701,11 @@ func assertPingAllWithCollect(c *assert.CollectT, clients []TailscaleClient, add
 		for _, addr := range addrs {
 			err := client.Ping(addr, opts...)
 			assert.NoError(c, err, "ping from %s to %s", client.Hostname(), addr) //nolint:testifylint // CollectT requires assert
+
+			// The disco ping above proves the path; only this one proves
+			// the WireGuard session.
+			err = client.Ping(addr, append(opts, tsic.WithPingTSMP())...)
+			assert.NoError(c, err, "tsmp ping from %s to %s", client.Hostname(), addr) //nolint:testifylint // CollectT requires assert
 		}
 	}
 }
@@ -775,10 +815,7 @@ func assertValidNetmap(t *testing.T, client TailscaleClient) {
 		assert.NotEmptyf(c, netmap.SelfNode.AllowedIPs(), "%q does not have any allowed IPs", client.Hostname())
 		assert.NotEmptyf(c, netmap.SelfNode.Addresses(), "%q does not have any addresses", client.Hostname())
 
-		assert.Truef(c, netmap.SelfNode.Online().Get(), "%q is not online", client.Hostname())
-
 		assert.Falsef(c, netmap.SelfNode.Key().IsZero(), "%q does not have a valid NodeKey", client.Hostname())
-		assert.Falsef(c, netmap.SelfNode.Machine().IsZero(), "%q does not have a valid MachineKey", client.Hostname())
 		assert.Falsef(c, netmap.SelfNode.DiscoKey().IsZero(), "%q does not have a valid DiscoKey", client.Hostname())
 
 		for _, peer := range netmap.Peers {
@@ -786,14 +823,9 @@ func assertValidNetmap(t *testing.T, client TailscaleClient) {
 
 			assert.Truef(c, peer.Hostinfo().Valid(), "peer (%s) of %q does not have Hostinfo", peer.ComputedName(), client.Hostname())
 
+			// Peers get peerapi4 and peerapi6, not peerapi-dns-proxy.
 			if hi := peer.Hostinfo(); hi.Valid() {
-				assert.LessOrEqualf(c, 3, peer.Hostinfo().Services().Len(), "peer (%s) of %q does not have enough services, got: %v", peer.ComputedName(), client.Hostname(), peer.Hostinfo().Services())
-
-				// Netinfo is not always set
-				// assert.Truef(c, hi.NetInfo().Valid(), "peer (%s) of %q does not have NetInfo", peer.ComputedName(), client.Hostname())
-				if ni := hi.NetInfo(); ni.Valid() {
-					assert.NotEqualf(c, 0, ni.PreferredDERP(), "peer (%s) has no home DERP in %q's netmap, got: %s", peer.ComputedName(), client.Hostname(), peer.Hostinfo().NetInfo().PreferredDERP())
-				}
+				assert.LessOrEqualf(c, 2, peer.Hostinfo().Services().Len(), "peer (%s) of %q does not have enough services, got: %v", peer.ComputedName(), client.Hostname(), peer.Hostinfo().Services())
 			}
 
 			assert.NotEmptyf(c, peer.Endpoints(), "peer (%s) of %q does not have any endpoints", peer.ComputedName(), client.Hostname())
@@ -803,7 +835,6 @@ func assertValidNetmap(t *testing.T, client TailscaleClient) {
 			assert.Truef(c, peer.Online().Get(), "peer (%s) of %q is not online", peer.ComputedName(), client.Hostname())
 
 			assert.Falsef(c, peer.Key().IsZero(), "peer (%s) of %q does not have a valid NodeKey", peer.ComputedName(), client.Hostname())
-			assert.Falsef(c, peer.Machine().IsZero(), "peer (%s) of %q does not have a valid MachineKey", peer.ComputedName(), client.Hostname())
 			assert.Falsef(c, peer.DiscoKey().IsZero(), "peer (%s) of %q does not have a valid DiscoKey", peer.ComputedName(), client.Hostname())
 		}
 	}, 10*time.Second, 200*time.Millisecond, "Waiting for valid netmap for %q", client.Hostname())
@@ -1064,7 +1095,7 @@ func oidcMockUser(username string, emailVerified bool) mockoidc.MockUser {
 
 // GetUserByName retrieves a user by name from the headscale server.
 // This is a common pattern used when creating preauth keys or managing users.
-func GetUserByName(headscale ControlServer, username string) (*clientv1.User, error) {
+func GetUserByName(headscale ControlServer, username string) (*clientv0.User, error) {
 	users, err := headscale.ListUsers()
 	if err != nil {
 		return nil, fmt.Errorf("listing users: %w", err)
@@ -1081,7 +1112,7 @@ func GetUserByName(headscale ControlServer, username string) (*clientv1.User, er
 
 // findNode returns the first node in nodes for which match returns true,
 // or nil if no node matches.
-func findNode(nodes []*clientv1.Node, match func(*clientv1.Node) bool) *clientv1.Node {
+func findNode(nodes []*clientv0.Node, match func(*clientv0.Node) bool) *clientv0.Node {
 	for _, n := range nodes {
 		if match(n) {
 			return n

@@ -12,6 +12,9 @@ RUN mkdir -p /var/run/headscale
 # Copy pre-built headscale binary from build context
 COPY headscale /usr/local/bin/headscale
 
+# The cobra CLI before 0.30 had no --version: a revert fails here.
+RUN headscale --version
+
 ENTRYPOINT []
 EXPOSE 8080/tcp
 CMD ["/usr/local/bin/headscale"]
