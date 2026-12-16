@@ -22,8 +22,8 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: NixOS/nix-installer-action@6b8548fe06acfb0155a50ab5d561accb215764cc # main
-    - uses: Mic92/hestia@fb239a2f72d4b6e26eec5425f289dea23b27a527 # v2.0.0
+    - uses: NixOS/nix-installer-action@v1.0.0
+    - uses: Mic92/hestia@v3.1.0
 
     - name: Build headscale
       shell: bash
@@ -51,10 +51,8 @@ runs:
         server_url: ${URL}
         listen_addr: 0.0.0.0:8443
         metrics_listen_addr: 127.0.0.1:9090
-        grpc_listen_addr: 127.0.0.1:50443
         unix_socket: /tmp/hs/headscale.sock
         unix_socket_permission: "0770"
-        private_key_path: /tmp/hs/private.key
         noise:
           private_key_path: /tmp/hs/noise.key
         prefixes:
@@ -69,10 +67,9 @@ runs:
             region_name: Headscale Embedded DERP
             stun_listen_addr: 0.0.0.0:3478
             private_key_path: /tmp/hs/derp.key
-            automatically_add_embedded_derp_region: true
+            add_region_to_map: true
           urls: []
-          auto_update_enabled: false
-          update_frequency: 1m
+          refresh_interval: 0
         database:
           type: sqlite
           sqlite:
@@ -83,8 +80,9 @@ runs:
           nameservers:
             global:
               - 1.1.1.1
-        tls_cert_path: /tmp/hs/tls.crt
-        tls_key_path: /tmp/hs/tls.key
+        tls:
+          cert_path: /tmp/hs/tls.crt
+          key_path: /tmp/hs/tls.key
         policy:
           mode: file
           path: /tmp/hs/policy.hujson
@@ -103,9 +101,8 @@ runs:
         curl -fsS --retry 60 --retry-delay 1 --retry-all-errors --cacert /tmp/hs/tls.crt \
           "${URL}/health" || { cat /tmp/hs/serve.log; exit 1; }
 
-        # Not UID: that is a readonly bash builtin.
-        USERID=$(./result/bin/headscale users create ci -o json | jq -r .id)
-        PREAUTH=$(./result/bin/headscale preauthkeys create --user "$USERID" --reusable)
+        ./result/bin/headscale users create ci >/dev/null
+        PREAUTH=$(./result/bin/headscale auth keys create ci --reusable)
 
         echo "::add-mask::$PREAUTH"
         {
@@ -121,9 +118,9 @@ runs:
         PREAUTH: ${{ steps.bootstrap.outputs.preauth }}
       run: |
         set -euo pipefail
-        # Pinned via flake.lock and kept off PATH, so the action's own tailscale
+        # Pinned via the tack lock and kept off PATH, so the action's own tailscale
         # stays the one `tailscale` resolves to in later steps.
-        nix build --inputs-from . nixpkgs#tailscale -o /tmp/pre-ts
+        nix build --impure --expr '(import ./.tack { }).nixpkgs.legacyPackages.${builtins.currentSystem}.tailscale' -o /tmp/pre-ts
 
         # Userspace networking: no tun/root needed. Distinct port so it does not
         # collide with the action's own tailscaled later in the join jobs.

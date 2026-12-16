@@ -39,15 +39,13 @@ func setupStormBatcher(tb testing.TB, nodeCount, workers int, policy string) (*T
 	cfg := &types.Config{
 		Database: types.DatabaseConfig{
 			Type:   types.DatabaseSqlite,
-			Sqlite: types.SqliteConfig{Path: tmpDir + "/headscale_test.db"},
+			Sqlite: types.SqliteConfig{Path: tmpDir + "/headscale_test.db", WriteAheadLog: true},
 		},
-		PrefixV4:     &prefixV4,
-		PrefixV6:     &prefixV6,
-		IPAllocation: types.IPAllocationStrategySequential,
-		BaseDomain:   "headscale.test",
-		Policy:       types.PolicyConfig{Mode: types.PolicyModeDB},
+		Prefixes:  types.PrefixesConfig{V4: &prefixV4, V6: &prefixV6, Allocation: types.IPAllocationStrategySequential},
+		DNSConfig: types.DNSConfig{BaseDomain: "headscale.test"},
+		Policy:    types.PolicyConfig{Mode: types.PolicyModeDB},
 		DERP: types.DERPConfig{
-			ServerEnabled: false,
+			Server: types.DERPServerConfig{Enabled: false},
 			DERPMap: &tailcfg.DERPMap{
 				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{999: {RegionID: 999}},
 			},
@@ -62,7 +60,7 @@ func setupStormBatcher(tb testing.TB, nodeCount, workers int, policy string) (*T
 		},
 	}
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabaseShared(tb.Context(), cfg)
 	require.NoError(tb, err)
 
 	users := database.CreateUsersForTest(1, "testuser")
@@ -76,10 +74,10 @@ func setupStormBatcher(tb testing.TB, nodeCount, workers int, policy string) (*T
 		})
 	}
 
-	st, err := state.NewState(cfg)
+	st, err := state.NewState(tb.Context(), cfg)
 	require.NoError(tb, err)
 
-	derpMap, err := derp.GetDERPMap(cfg.DERP)
+	derpMap, err := derp.GetDERPMap(tb.Context(), cfg.DERP, cfg.DNSConfig.BaseDomain)
 	require.NoError(tb, err)
 	st.SetDERPMap(derpMap)
 

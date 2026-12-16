@@ -55,7 +55,7 @@ changing.
 | `--timeout`         | `120m`         | Total test timeout. Use the built-in flag — never wrap with bash `timeout`. |
 | `--postgres`        | `false`        | Use PostgreSQL instead of SQLite                                            |
 | `--failfast`        | `true`         | Stop on first test failure                                                  |
-| `--go-version`      | auto           | Detected from `go.mod` (currently 1.27.0)                                   |
+| `--go-version`      | auto           | Detected from `go.mod` (currently 1.27.4)                                   |
 | `--test-binary`     | unset          | Execute a precompiled integration test binary instead of running `go test`  |
 | `--clean-before`    | `true`         | Clean stale (stopped/exited) containers before starting                     |
 | `--clean-after`     | `true`         | Clean this run's containers after completion                                |
@@ -148,6 +148,26 @@ docker ps --filter "label=hi.run-id=20260409-104215-mdjtzx"
 The run ID appears at the top of the `hi run` output — copy it from
 there rather than trying to reconstruct it.
 
+## Android tests
+
+`TestAndroid*` (in `integration/android/`) boot the official Tailscale
+Android app in an emulator. They need an x86_64 Docker host exposing
+`/dev/kvm` (`hi doctor` warns when it is missing) and skip unless an
+APK is given:
+
+```bash
+export HEADSCALE_INTEGRATION_ANDROID_APK=https://pkgs.tailscale.com/stable/tailscale-android-universal-1.102.4.apk
+go run ./cmd/hi run "^TestAndroid" --failfast=false
+```
+
+The APK may also be an absolute path under the repository.
+`HEADSCALE_INTEGRATION_ANDROID_UPGRADE_FROM` names an older APK for
+`TestAndroidUpgrade` to start from; it must share the APK's signing key. The first
+run builds `Dockerfile.android-integration` (SDK + system image, ~13 GB);
+set `HEADSCALE_INTEGRATION_ANDROID_IMAGE` to reuse a pre-built one. On
+UI failures the run saves `android-*-missing-*.png`/`.xml` (screenshot
+and uiautomator dump) and `android-*.logcat.log` to the artefacts dir.
+
 ## Artefacts
 
 Every run saves debugging artefacts under `control_logs/{runID}/`:
@@ -228,7 +248,7 @@ do not retry hoping the flake goes away.
 ### Route advertisement timing
 
 Test asserts route state before the client has finished propagating its
-Hostinfo update. Symptom: `nodes[0].GetAvailableRoutes()` empty when
+Hostinfo update. Symptom: `nodes[0].AdvertisedRoutes` empty when
 the test expects a route.
 
 - **Wrong fix**: `time.Sleep(5 * time.Second)` — fragile and slow.

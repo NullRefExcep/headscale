@@ -34,12 +34,13 @@ log:
 
 ### Database logging
 
-The database debug mode logs all database queries. Enable it to see how Headscale interacts with its database. This also
-requires the application log level to be set to either `debug` or `trace`.
+The database debug mode logs database queries: ordinary queries at level `debug`, queries slower than
+`database.gorm.slow_threshold` at `warn` and failed queries at `error`. Enable it to see how Headscale interacts with its
+database. Ordinary queries show only with the application log level set to either `debug` or `trace`.
 
 ```yaml hl_lines="3 7"
 database:
-  # Enable debug mode. This setting requires the log.level to be set to "debug" or "trace".
+  # Enable query logging. Ordinary queries need log.level "debug" or "trace".
   debug: false
 
 log:
@@ -70,6 +71,11 @@ Headscale provides a metrics and debug endpoint. It allows to introspect differe
 Query metrics via <http://localhost:9090/metrics> and get an overview of available debug information via
 <http://localhost:9090/debug/>. Metrics may be queried from outside localhost but the debug interface is subject to
 additional protection despite listening on all interfaces.
+
+The debug interface accepts requests addressed to an IP literal, `localhost`, the host in `server_url`, or the hostname
+in `metrics_listen_addr`. Hostnames are case-insensitive and may end in a dot. Other hostnames receive HTTP 403; use an
+IP address or one of the accepted names. `dns.base_domain` does not add accepted hosts. This check covers all debug
+paths, including statsviz. `/metrics` accepts any Host.
 
 === "Direct access"
 

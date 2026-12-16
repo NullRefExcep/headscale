@@ -2,9 +2,11 @@ package integration
 
 import (
 	"encoding/json"
+	"os"
 	"testing"
 	"time"
 
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
 	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/integration/hsic"
@@ -15,194 +17,10 @@ import (
 	"tailscale.com/tailcfg"
 )
 
-// TestPolicyCheckCommand exercises `headscale policy check` across the
-// matrix that nblock asked about on PR #3229:
-//
-//   - policyMode: server runs with policy_mode=file vs policy_mode=database.
-//     `check` reads from `--file`, so the server-side mode should not
-//     change the outcome; running both proves that.
-//   - fixture: ACL only, ACL with passing tests, ACL with failing tests.
-//   - bypass: no-bypass talks to the server over gRPC; bypass opens the
-//     database directly.
-//
-// Each policy mode shares one scenario across its sequential checks because
-// policy_mode is fixed at boot. The two users + two nodes give the tests
-// block real `user@` aliases to resolve against. Check inputs are separate
-// from the live policy, which must remain unchanged after every check.
-func TestPolicyCheckCommand(t *testing.T) {
-	IntegrationSkip(t)
-
-	type fixture struct {
-		name   string
-		policy policyv2.Policy
-	}
-
-	const (
-		user1 = "user1@"
-		user2 = "user2@"
-	)
-
-	aclOnly := policyv2.Policy{
-		ACLs: []policyv2.ACL{
-			{
-				Action:   policyv2.ActionAccept,
-				Protocol: "tcp", //nolint:goconst // protocol literal, used inline once
-				Sources:  []policyv2.Alias{usernamep(user1)},
-				Destinations: []policyv2.AliasWithPorts{
-					aliasWithPorts(usernamep(user2), tailcfg.PortRange{First: 22, Last: 22}),
-				},
-			},
-		},
-	}
-
-	aclPlusPassingTests := aclOnly
-	aclPlusPassingTests.Tests = []policyv2.PolicyTest{
-		{
-			Src:    user1,
-			Accept: []string{user2 + ":22"},
-		},
-	}
-
-	aclPlusFailingTests := aclOnly
-	aclPlusFailingTests.Tests = []policyv2.PolicyTest{
-		{
-			// Reverse direction is not allowed by the ACL; the test
-			// asserts ALLOWED, so it must fail.
-			Src:    user2,
-			Accept: []string{user1 + ":22"},
-		},
-	}
-
-	fixtures := []fixture{
-		{name: "acl-only", policy: aclOnly},
-		{name: "acl-plus-passing-tests", policy: aclPlusPassingTests},
-		{name: "acl-plus-failing-tests", policy: aclPlusFailingTests},
-	}
-
-	type row struct {
-		name       string
-		fixture    fixture
-		bypass     bool
-		wantErr    string
-		wantStdout string
-	}
-
-	modes := []types.PolicyMode{types.PolicyModeFile, types.PolicyModeDB}
-	bypasses := []bool{false, true}
-	rows := make([]row, 0, len(fixtures)*len(bypasses))
-
-	for _, f := range fixtures {
-		for _, bypass := range bypasses {
-			suffix := "no-bypass"
-			if bypass {
-				suffix = "bypass"
-			}
-
-			r := row{
-				name:       f.name + "-" + suffix,
-				fixture:    f,
-				bypass:     bypass,
-				wantStdout: "Policy is valid",
-			}
-			if f.name == "acl-plus-failing-tests" {
-				r.wantErr = "test(s) failed"
-				r.wantStdout = ""
-			}
-
-			rows = append(rows, r)
-		}
-	}
-
-	// Use a live policy distinct from every check fixture so an accidental
-	// policy update is observable, including for the ACL-only fixture.
-	livePolicy := policyv2.Policy{
-		ACLs: []policyv2.ACL{
-			{
-				Action:  policyv2.ActionAccept,
-				Sources: []policyv2.Alias{wildcard()},
-				Destinations: []policyv2.AliasWithPorts{
-					aliasWithPorts(wildcard(), tailcfg.PortRangeAny),
-				},
-			},
-		},
-	}
-	livePolicyBytes, err := json.Marshal(livePolicy)
-	require.NoError(t, err)
-
-	for _, mode := range modes {
-		t.Run(string(mode), func(t *testing.T) {
-			spec := ScenarioSpec{
-				NodesPerUser: 1,
-				Users:        []string{"user1", "user2"}, //nolint:goconst // matches usernamep("user1@")/("user2@") above
-			}
-
-			scenario, err := NewScenario(spec)
-			require.NoError(t, err)
-
-			t.Cleanup(func() { scenario.ShutdownAssertNoPanics(t) })
-
-			err = scenario.CreateHeadscaleEnv(
-				[]tsic.Option{},
-				hsic.WithTestName("cli-policycheck"),
-				hsic.WithPolicyMode(mode),
-				hsic.WithACLPolicy(&livePolicy),
-			)
-			require.NoError(t, err)
-
-			headscale, err := scenario.Headscale()
-			require.NoError(t, err)
-
-			require.EventuallyWithT(t, func(c *assert.CollectT) {
-				stdout, err := headscale.Execute([]string{"headscale", "policy", "get"})
-				assert.NoError(c, err)
-				assert.JSONEq(c, string(livePolicyBytes), stdout)
-			}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "live policy should be loaded before checks")
-
-			for _, tt := range rows {
-				t.Run(tt.name, func(t *testing.T) {
-					pBytes, err := json.Marshal(tt.fixture.policy)
-					require.NoError(t, err)
-
-					policyFilePath := "/etc/headscale/policy-check-" + tt.name + ".json"
-					err = headscale.WriteFile(policyFilePath, pBytes)
-					require.NoError(t, err)
-
-					t.Cleanup(func() {
-						assert.EventuallyWithT(t, func(c *assert.CollectT) {
-							stdout, err := headscale.Execute([]string{"headscale", "policy", "get"})
-							assert.NoError(c, err)
-							assert.JSONEq(c, string(livePolicyBytes), stdout)
-						}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "policy check must not alter the live policy")
-					})
-
-					cmd := []string{"headscale", "policy", "check", "-f", policyFilePath} //nolint:goconst // CLI invocation
-					if tt.bypass {
-						// --force suppresses the "is the server running?"
-						// confirmation prompt so the command can run
-						// non-interactively under the test harness.
-						cmd = append(cmd, "--bypass-server-and-access-database-directly", "--force")
-					}
-
-					stdout, err := headscale.Execute(cmd)
-
-					if tt.wantErr != "" {
-						require.ErrorContains(t, err, tt.wantErr)
-
-						return
-					}
-
-					require.NoError(t, err)
-					require.Contains(t, stdout, tt.wantStdout)
-				})
-			}
-		})
-	}
-}
-
 // TestSSHTestsRejectFailingPolicy asserts `headscale policy set` rejects
-// a policy whose sshTests fail, surfaces the engine's "test(s) failed"
-// sentinel, and leaves the stored policy unchanged. autogroup:member as
-// dst lets every scenario node count, so no tagged node is needed.
+// a policy whose sshTests fail, names the failed test, and leaves the
+// stored policy unchanged. The tests name user1's
+// node by its user, so no tagged node is needed.
 func TestSSHTestsRejectFailingPolicy(t *testing.T) {
 	IntegrationSkip(t)
 
@@ -211,14 +29,15 @@ func TestSSHTestsRejectFailingPolicy(t *testing.T) {
 		user2 = "user2@"
 	)
 
-	// Good policy: user1@ may SSH as root, and the sshTests asserts it.
+	// Good policy: user1@ may SSH as root to its own devices, and the
+	// sshTests asserts it.
 	goodPolicy := policyv2.Policy{
 		SSHs: []policyv2.SSH{
 			{
 				Action:  policyv2.SSHActionAccept,
 				Sources: policyv2.SSHSrcAliases{usernamep(user1)},
 				Destinations: policyv2.SSHDstAliases{
-					new(policyv2.AutoGroupMember),
+					new(policyv2.AutoGroupSelf),
 				},
 				Users: []policyv2.SSHUser{policyv2.SSHUser("root")},
 			},
@@ -226,7 +45,7 @@ func TestSSHTestsRejectFailingPolicy(t *testing.T) {
 		SSHTests: []policyv2.SSHPolicyTest{
 			{
 				Src:    usernamep(user1),
-				Dst:    policyv2.SSHTestDestinations{new(policyv2.AutoGroupMember)},
+				Dst:    policyv2.SSHTestDestinations{usernamep(user1)},
 				Accept: []policyv2.SSHUser{policyv2.SSHUser("root")},
 			},
 		},
@@ -238,7 +57,7 @@ func TestSSHTestsRejectFailingPolicy(t *testing.T) {
 	badPolicy.SSHTests = []policyv2.SSHPolicyTest{
 		{
 			Src:    usernamep(user2),
-			Dst:    policyv2.SSHTestDestinations{new(policyv2.AutoGroupMember)},
+			Dst:    policyv2.SSHTestDestinations{usernamep(user1)},
 			Accept: []policyv2.SSHUser{policyv2.SSHUser("root")},
 		},
 	}
@@ -257,7 +76,7 @@ func TestSSHTestsRejectFailingPolicy(t *testing.T) {
 		[]tsic.Option{},
 		hsic.WithTestName("cli-policyset-sshtests"),
 		hsic.WithConfigEnv(map[string]string{
-			"HEADSCALE_POLICY_MODE": types.PolicyModeDB,
+			"HEADSCALE_POLICY_MODE": string(types.PolicyModeDB),
 		}),
 	)
 	require.NoError(t, err)
@@ -281,7 +100,7 @@ func TestSSHTestsRejectFailingPolicy(t *testing.T) {
 
 	// Establish the good policy as the live policy.
 	_, err = headscale.Execute([]string{
-		"headscale", "policy", "set", "-f", goodPath,
+		"headscale", "policy", "set", goodPath,
 	})
 	require.NoError(t, err, "setting the good policy must succeed")
 
@@ -294,14 +113,14 @@ func TestSSHTestsRejectFailingPolicy(t *testing.T) {
 		"server should report the good policy after the initial set")
 
 	// Attempt to overwrite with a policy whose sshTests fail. The CLI
-	// must surface the engine's "test(s) failed" sentinel and exit
-	// non-zero.
+	// must name the failed test and exit non-zero.
 	_, err = headscale.Execute([]string{
-		"headscale", "policy", "set", "-f", badPath,
+		"headscale", "policy", "set", badPath,
 	})
 	require.Error(t, err, "setting a policy with failing sshTests must fail")
-	require.ErrorContains(t, err, "test(s) failed",
-		"CLI error must surface the engine's test failure sentinel")
+	require.ErrorContains(t, err, "the policy is not valid.")
+	require.ErrorContains(t, err, "SSH test user2@ -> user1@ as root: expected accept, got deny",
+		"CLI error must name the failed test")
 
 	// The rejected write must not have mutated the stored policy.
 	stdoutAfter, err := headscale.Execute([]string{
@@ -366,7 +185,6 @@ func TestPolicyCommand(t *testing.T) {
 			"headscale",
 			"policy",
 			"set",
-			"-f",
 			policyFilePath,
 		},
 	)
@@ -375,7 +193,7 @@ func TestPolicyCommand(t *testing.T) {
 
 	// Get the current policy and check
 	// if it is the same as the one we set.
-	var output *policyv2.Policy
+	var output clientv0.Policy
 
 	assert.EventuallyWithT(t, func(c *assert.CollectT) {
 		err = executeAndUnmarshal(
@@ -392,8 +210,17 @@ func TestPolicyCommand(t *testing.T) {
 		assert.NoError(c, err)
 	}, integrationutil.ScaledTimeout(10*time.Second), integrationutil.FastPoll, "Waiting for policy get command")
 
-	assert.Len(t, output.TagOwners, 1)
-	assert.Len(t, output.ACLs, 1)
+	assert.Equal(t, clientv0.PolicyModeDatabase, output.Mode)
+	assert.False(t, output.Updated.IsNull(), "a stored policy has its time")
+
+	var pol policyv2.Policy
+	require.NoError(t, json.Unmarshal([]byte(output.Policy), &pol))
+	assert.Len(t, pol.TagOwners, 1)
+	assert.Len(t, pol.ACLs, 1)
+
+	// reload reads the stored policy again.
+	_, err = headscale.Execute([]string{"headscale", "policy", "reload"})
+	require.NoError(t, err)
 }
 
 func TestPolicyBrokenConfigCommand(t *testing.T) {
@@ -453,22 +280,150 @@ func TestPolicyBrokenConfigCommand(t *testing.T) {
 			"headscale",
 			"policy",
 			"set",
-			"-f",
 			policyFilePath,
 		},
 	)
 	require.ErrorContains(t, err, `action="unknown-action" is not supported: invalid ACL action`)
 
 	// The new policy was invalid, the old one should still be in place, which
-	// is none.
-	_, err = headscale.Execute(
-		[]string{
-			"headscale",
-			"policy",
-			"get",
-			"--output",
-			"json",
-		},
+	// is none: an empty policy with no time.
+	var output clientv0.Policy
+
+	err = executeAndUnmarshal(headscale, []string{"headscale", "policy", "get", "--output", "json"}, &output)
+	require.NoError(t, err)
+	assert.Empty(t, output.Policy)
+	assert.True(t, output.Updated.IsNull())
+}
+
+// TestPolicyFileModeCommand covers the policy commands when the policy is a
+// file: set is refused and names the file, a dry run still checks, get names
+// the file, and reload reads it again.
+func TestPolicyFileModeCommand(t *testing.T) {
+	IntegrationSkip(t)
+
+	scenario, err := NewScenario(ScenarioSpec{NodesPerUser: 1, Users: []string{"user1"}})
+	require.NoError(t, err)
+
+	defer scenario.ShutdownAssertNoPanics(t)
+
+	pol := allowAllWithTagOwners("user1", "tag:file")
+
+	err = scenario.CreateHeadscaleEnv(
+		[]tsic.Option{},
+		hsic.WithTestName("cli-policyfile"),
+		hsic.WithACLPolicy(pol),
+		hsic.WithPolicyMode(types.PolicyModeFile),
 	)
-	assert.ErrorContains(t, err, "acl policy not found")
+	require.NoError(t, err)
+
+	headscale, err := scenario.Headscale()
+	require.NoError(t, err)
+
+	const path = "/etc/headscale/acl.hujson"
+
+	_, err = headscale.Execute([]string{"headscale", "policy", "set", path})
+	require.ErrorContains(t, err, "the policy is read from "+path+". Edit that file.")
+
+	out, err := headscale.Execute([]string{"headscale", "policy", "set", path, "--dry-run"})
+	require.NoError(t, err)
+	assert.Contains(t, out, "Nothing was changed.")
+
+	var got clientv0.Policy
+
+	err = executeAndUnmarshal(headscale, []string{"headscale", "policy", "get", "--output", "json"}, &got)
+	require.NoError(t, err)
+	assert.Equal(t, clientv0.PolicyModeFile, got.Mode)
+	assert.Equal(t, path, got.Path)
+
+	var stored policyv2.Policy
+	require.NoError(t, json.Unmarshal([]byte(got.Policy), &stored))
+	assert.Contains(t, stored.TagOwners, policyv2.Tag("tag:file"))
+
+	// reload reads the file again: a change to it is in force after.
+	changed, err := json.Marshal(allowAllWithTagOwners("user1", "tag:file", "tag:reloaded"))
+	require.NoError(t, err)
+	require.NoError(t, headscale.WriteFile(path, changed))
+
+	out, err = headscale.Execute([]string{"headscale", "policy", "reload"})
+	require.NoError(t, err)
+	assert.Contains(t, out, "Policy reloaded from "+path+".")
+
+	out, err = headscale.Execute([]string{"headscale", "policy", "get"})
+	require.NoError(t, err)
+	assert.JSONEq(t, string(changed), out, "the server holds the file as it is now")
+
+	_, err = headscale.Execute([]string{"headscale", "auth", "keys", "create", "tag:reloaded"})
+	require.NoError(t, err, "a tag only the reloaded file names is in force")
+}
+
+// TestPolicyBypassCommand covers the database bypass: it refuses a running
+// server, and with the server stopped it stores a policy that the server
+// then starts with.
+func TestPolicyBypassCommand(t *testing.T) {
+	IntegrationSkip(t)
+
+	scenario, err := NewScenario(ScenarioSpec{Users: []string{"user1"}})
+	require.NoError(t, err)
+
+	defer scenario.ShutdownAssertNoPanics(t)
+
+	err = scenario.CreateHeadscaleEnv(
+		[]tsic.Option{},
+		hsic.WithTestName("cli-policybypass"),
+		hsic.WithPolicyMode(types.PolicyModeDB),
+	)
+	require.NoError(t, err)
+
+	headscale, err := scenario.Headscale()
+	require.NoError(t, err)
+
+	const (
+		bypass = "--bypass-server-and-access-database-directly"
+		path   = "/etc/headscale/bypass.json"
+	)
+
+	pBytes, err := json.Marshal(allowAllWithTagOwners("user1", "tag:bypass"))
+	require.NoError(t, err)
+	require.NoError(t, headscale.WriteFile(path, pBytes))
+
+	_, err = headscale.Execute([]string{"headscale", "policy", "get", bypass, "--force"})
+	require.ErrorContains(t, err, "a server is running")
+
+	hs, ok := headscale.(*hsic.HeadscaleInContainer)
+	require.True(t, ok)
+	require.NoError(t, hs.SendInterrupt())
+
+	// The container lives on for a while after serve exits; the bypass must
+	// do its work in that time.
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		_, err := hs.PID()
+		assert.ErrorIs(c, err, os.ErrNotExist)
+	}, integrationutil.ScaledTimeout(10*time.Second), integrationutil.FastPoll, "waiting for serve to stop")
+
+	before, err := headscale.Execute([]string{"headscale", "policy", "get", bypass, "--force"})
+	require.NoError(t, err)
+
+	out, err := headscale.Execute([]string{"headscale", "policy", "set", path, bypass, "--dry-run", "--force"})
+	require.NoError(t, err)
+	assert.Contains(t, out, "Nothing was changed.")
+
+	after, err := headscale.Execute([]string{"headscale", "policy", "get", bypass, "--force"})
+	require.NoError(t, err)
+	require.Equal(t, before, after, "a dry run stores nothing")
+	require.NotContains(t, after, "tag:bypass")
+
+	_, err = headscale.Execute([]string{"headscale", "policy", "set", path, bypass, "--force"})
+	require.NoError(t, err)
+
+	out, err = headscale.Execute([]string{"headscale", "policy", "get", bypass, "--force"})
+	require.NoError(t, err)
+	require.JSONEq(t, string(pBytes), out)
+
+	require.NoError(t, headscale.Restart())
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		out, err := headscale.Execute([]string{"headscale", "policy", "get"})
+		assert.NoError(c, err)
+		assert.JSONEq(c, string(pBytes), out)
+	}, integrationutil.ScaledTimeout(30*time.Second), integrationutil.SlowPoll, "the server starts with the policy the bypass stored")
 }

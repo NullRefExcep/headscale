@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	clientv1 "github.com/juanfont/headscale/gen/client/v1"
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
 	"github.com/juanfont/headscale/integration/hsic"
 	"github.com/juanfont/headscale/integration/integrationutil"
 	"github.com/juanfont/headscale/integration/tsic"
@@ -28,6 +28,8 @@ import (
 // The bug: When authentication fails, the middleware writes "Unauthorized"
 // but doesn't return early, allowing the handler to execute and append
 // sensitive data to the response.
+//
+// TODO(0.33): remove with /api/v1.
 func TestAPIAuthenticationBypass(t *testing.T) {
 	IntegrationSkip(t)
 
@@ -53,9 +55,10 @@ func TestAPIAuthenticationBypass(t *testing.T) {
 		apiKeyOutput, err := headscale.Execute(
 			[]string{
 				"headscale",
-				"apikeys",
+				"api",
+				"keys",
 				"create",
-				"--expiration",
+				"--expiry",
 				"24h",
 			},
 		)
@@ -215,7 +218,7 @@ func TestAPIAuthenticationBypass(t *testing.T) {
 			"Expected 200 status code with valid API key")
 
 		// Should be able to parse as JSON
-		var response clientv1.ListUsersOutputBody
+		var response v1Users
 
 		err = json.Unmarshal(body, &response)
 		require.NoError(t, err, "Response should be valid JSON with valid API key")
@@ -237,6 +240,8 @@ func TestAPIAuthenticationBypass(t *testing.T) {
 
 // TestAPIAuthenticationBypassCurl tests the same security issue using curl
 // from inside a container, which is closer to how the issue was discovered.
+//
+// TODO(0.33): remove with /api/v1.
 func TestAPIAuthenticationBypassCurl(t *testing.T) {
 	IntegrationSkip(t)
 
@@ -259,9 +264,10 @@ func TestAPIAuthenticationBypassCurl(t *testing.T) {
 	apiKeyOutput, err := headscale.Execute(
 		[]string{
 			"headscale",
-			"apikeys",
+			"api",
+			"keys",
 			"create",
-			"--expiration",
+			"--expiry",
 			"24h",
 		},
 	)
@@ -405,7 +411,7 @@ func TestAPIAuthenticationBypassCurl(t *testing.T) {
 			"Curl with valid API key should return 200")
 
 		// Should contain user data
-		var response clientv1.ListUsersOutputBody
+		var response v1Users
 
 		err = json.Unmarshal([]byte(responseBody), &response)
 		require.NoError(t, err, "Response should be valid JSON")
@@ -444,9 +450,10 @@ func TestRemoteCLIAuthenticationBypass(t *testing.T) {
 	apiKeyOutput, err := headscale.Execute(
 		[]string{
 			"headscale",
-			"apikeys",
+			"api",
+			"keys",
 			"create",
-			"--expiration",
+			"--expiry",
 			"24h",
 		},
 	)
@@ -488,14 +495,8 @@ func TestRemoteCLIAuthenticationBypass(t *testing.T) {
 			"remote connection with invalid API key should fail")
 
 		// Should contain authentication error message
-		outputStr := strings.ToLower(output)
-		assert.True(t,
-			strings.Contains(outputStr, "unauthorized") ||
-				strings.Contains(outputStr, "unauthenticated") ||
-				strings.Contains(outputStr, "invalid token") ||
-				strings.Contains(outputStr, "validating token") ||
-				strings.Contains(outputStr, "authentication"),
-			"Error should indicate authentication failure, got: %s", output)
+		assert.Contains(t, output, "the server did not accept the credential of this CLI",
+			"Error should indicate authentication failure")
 
 		// Should NOT leak user data
 		assert.NotContains(t, output, "grpcuser1",
@@ -519,7 +520,7 @@ func TestRemoteCLIAuthenticationBypass(t *testing.T) {
 
 		// CLI outputs the users array directly, not wrapped in a response object
 		// Parse as JSON array (CLI uses [json.Marshal])
-		var users []*clientv1.User
+		var users []*clientv0.User
 
 		err = json.Unmarshal([]byte(output), &users)
 		require.NoError(t, err, "Response should be valid JSON array")
@@ -532,6 +533,19 @@ func TestRemoteCLIAuthenticationBypass(t *testing.T) {
 
 		assert.Contains(t, userNames, "grpcuser1")
 		assert.Contains(t, userNames, "grpcuser2")
+
+		// whoami says the CLI is connected as the API key.
+		output, err = headscale.Execute(
+			[]string{
+				"sh", "-c",
+				fmt.Sprintf("HEADSCALE_CLI_ADDRESS=%s HEADSCALE_CLI_API_KEY=%s HEADSCALE_CLI_INSECURE=true headscale api whoami --output json", remoteAddr, validAPIKey),
+			},
+		)
+		require.NoError(t, err)
+
+		var me clientv0.Me
+		require.NoError(t, json.Unmarshal([]byte(output), &me))
+		assert.Equal(t, clientv0.PrincipalKindApiKey, me.Principal.Kind)
 	})
 }
 
@@ -565,9 +579,10 @@ func TestCLIWithConfigAuthenticationBypass(t *testing.T) {
 	apiKeyOutput, err := headscale.Execute(
 		[]string{
 			"headscale",
-			"apikeys",
+			"api",
+			"keys",
 			"create",
-			"--expiration",
+			"--expiry",
 			"24h",
 		},
 	)
@@ -641,14 +656,8 @@ cli:
 			"CLI with invalid API key should fail")
 
 		// Should indicate authentication failure
-		outputStr := strings.ToLower(output)
-		assert.True(t,
-			strings.Contains(outputStr, "unauthorized") ||
-				strings.Contains(outputStr, "unauthenticated") ||
-				strings.Contains(outputStr, "invalid token") ||
-				strings.Contains(outputStr, "validating token") ||
-				strings.Contains(outputStr, "authentication"),
-			"Error should indicate authentication failure, got: %s", output)
+		assert.Contains(t, output, "the server did not accept the credential of this CLI",
+			"Error should indicate authentication failure")
 
 		// Should NOT leak user data
 		assert.NotContains(t, output, "cliuser1",
@@ -678,7 +687,7 @@ cli:
 
 		// CLI outputs the users array directly, not wrapped in a response object
 		// Parse as JSON array (CLI uses [json.Marshal])
-		var users []*clientv1.User
+		var users []*clientv0.User
 
 		err = json.Unmarshal([]byte(output), &users)
 		require.NoError(t, err, "Response should be valid JSON array")
@@ -692,4 +701,13 @@ cli:
 		assert.Contains(t, userNames, "cliuser1")
 		assert.Contains(t, userNames, "cliuser2")
 	})
+}
+
+// v1Users is the part of a /api/v1 user list these tests read.
+//
+// TODO(0.33): remove with /api/v1.
+type v1Users struct {
+	Users []struct {
+		Name string `json:"name"`
+	} `json:"users"`
 }

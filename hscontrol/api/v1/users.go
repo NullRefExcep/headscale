@@ -1,9 +1,12 @@
+// TODO(0.33): remove with /api/v1.
+
 package apiv1
 
 import (
 	"cmp"
 	"context"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 
@@ -69,6 +72,7 @@ func registerUsers(api huma.API, b Backend) {
 		Summary:     "Create user",
 		Tags:        []string{"Users"},
 		Security:    bearerAuth,
+		Responses:   conflictResponses(api),
 	}, func(ctx context.Context, in *createUserInput) (*userOutput, error) {
 		// Pre-check yields a 409 for the common case; the DB unique constraint
 		// is the real guard.
@@ -104,6 +108,7 @@ func registerUsers(api huma.API, b Backend) {
 		Summary:     "Rename user",
 		Tags:        []string{"Users"},
 		Security:    bearerAuth,
+		Responses:   conflictResponses(api),
 	}, func(ctx context.Context, in *renameUserInput) (*userOutput, error) {
 		oldID, err := parseUserID(in.OldID)
 		if err != nil {
@@ -115,17 +120,12 @@ func registerUsers(api huma.API, b Backend) {
 			return nil, mapError("renaming user", err)
 		}
 
-		_, c, err := b.State.RenameUser(types.UserID(oldUser.ID), in.NewName)
+		newUser, c, err := b.State.RenameUser(types.UserID(oldUser.ID), in.NewName)
 		if err != nil {
 			return nil, mapError("renaming user", err)
 		}
 
 		b.Change(c)
-
-		newUser, err := b.State.GetUserByName(in.NewName)
-		if err != nil {
-			return nil, huma.Error500InternalServerError("renaming user", err)
-		}
 
 		out := &userOutput{}
 		out.Body.User = userFromView(newUser.View())
@@ -151,12 +151,12 @@ func registerUsers(api huma.API, b Backend) {
 			return nil, mapError("deleting user", err)
 		}
 
-		policyChanged, err := b.State.DeleteUser(types.UserID(user.ID))
+		changes, err := b.State.DeleteUser(types.UserID(user.ID))
+		b.Change(changes...)
+
 		if err != nil {
 			return nil, mapError("deleting user", err)
 		}
-
-		b.Change(policyChanged)
 
 		return &deleteUserOutput{}, nil
 	})
@@ -171,7 +171,7 @@ func registerUsers(api huma.API, b Backend) {
 	}, func(ctx context.Context, in *listUsersInput) (*listUsersOutput, error) {
 		// Gateway parity: a non-numeric id is a 400 even when other filters win.
 		if in.ID != "" {
-			_, err := strconv.ParseUint(in.ID, 10, 64)
+			_, err := strconv.ParseUint(in.ID, 10, strconv.IntSize)
 			if err != nil {
 				return nil, huma.Error400BadRequest("invalid id", err)
 			}
@@ -207,7 +207,7 @@ func listUsersFiltered(b Backend, in *listUsersInput) ([]types.User, error) {
 	case in.Email != "":
 		return b.State.ListUsersWithFilter(&types.User{Email: in.Email})
 	case in.ID != "":
-		id, err := strconv.ParseUint(in.ID, 10, 64)
+		id, err := strconv.ParseUint(in.ID, 10, strconv.IntSize)
 		if err != nil {
 			return nil, err
 		}
@@ -223,10 +223,32 @@ func listUsersFiltered(b Backend, in *listUsersInput) ([]types.User, error) {
 }
 
 func parseUserID(s string) (types.UserID, error) {
-	id, err := strconv.ParseUint(s, 10, 64)
+	err := refuseLeadingZero(s, "id")
+	if err != nil {
+		return 0, err
+	}
+
+	// User IDs are uint: a wider one would wrap onto another user.
+	id, err := strconv.ParseUint(s, 10, strconv.IntSize)
 	if err != nil {
 		return 0, huma.Error400BadRequest("invalid user id", err)
 	}
 
 	return types.UserID(id), nil
+}
+
+// conflictResponses documents a 409 beside the default error. Listing it in
+// Operation.Errors would drop the default and change every other error in
+// the document and its generated client.
+func conflictResponses(api huma.API) map[string]*huma.Response {
+	problem := map[string]*huma.MediaType{
+		"application/problem+json": {
+			Schema: api.OpenAPI().Components.Schemas.Schema(reflect.TypeFor[huma.ErrorModel](), true, "Error"),
+		},
+	}
+
+	return map[string]*huma.Response{
+		"409":     {Description: http.StatusText(http.StatusConflict), Content: problem},
+		"default": {Description: "Error", Content: problem},
+	}
 }

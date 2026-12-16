@@ -1,15 +1,22 @@
+// TODO(0.33): remove with /api/v1.
+
 package apiv1
 
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"tailscale.com/net/tsaddr"
@@ -50,6 +57,7 @@ type Node struct {
 	RegisterMethod  string          `enum:"REGISTER_METHOD_UNSPECIFIED,REGISTER_METHOD_AUTH_KEY,REGISTER_METHOD_CLI,REGISTER_METHOD_OIDC" json:"registerMethod"`
 	GivenName       string          `json:"givenName"`
 	Online          bool            `json:"online"`
+	Ephemeral       bool            `json:"ephemeral"`
 	ApprovedRoutes  []string        `json:"approvedRoutes"                                                                                nullable:"false"`
 	AvailableRoutes []string        `json:"availableRoutes"                                                                               nullable:"false"`
 	SubnetRoutes    []string        `json:"subnetRoutes"                                                                                  nullable:"false"`
@@ -120,15 +128,158 @@ type (
 )
 
 // ExpireNodeRequestBody mirrors v1.ExpireNodeRequest. Both fields are optional;
-// an absent or all-zero body expires the node immediately, as gRPC does.
+// an absent body, or one that gives neither, expires the node immediately, as
+// gRPC does. Both are pointers so a member given, even false or the zero
+// time, is told from one not given (absent or null, as protojson reads null).
 type ExpireNodeRequestBody struct {
 	Expiry        *time.Time `json:"expiry,omitempty"`
-	DisableExpiry bool       `json:"disableExpiry,omitempty"`
+	DisableExpiry *bool      `json:"disableExpiry,omitempty"`
 }
 
+// expireNodeInput takes expiry and disableExpiry in the query, where 0.29 read
+// them and web UIs still send them, or in the body. Resolve fills the query
+// fields.
 type expireNodeInput struct {
 	NodeID string                 `format:"uint64"  path:"nodeId"`
 	Body   *ExpireNodeRequestBody `required:"false"`
+
+	queryExpiry  *time.Time
+	queryDisable *bool
+}
+
+// expireQueryParams documents the query Resolve reads; the input struct
+// cannot, since Huma's parser would read some forms the gateway refused.
+var expireQueryParams = []*huma.Param{
+	{Name: "expiry", In: "query", Schema: &huma.Schema{Type: huma.TypeString, Format: "date-time"}},
+	{
+		Name: "disableExpiry", In: "query",
+		Description: "When true, sets expiry to null (node will never expire).",
+		Schema:      &huma.Schema{Type: huma.TypeBoolean},
+	},
+}
+
+// Resolve reads the query by the rules 0.29's grpc-gateway applied to
+// ExpireNodeRequest (runtime/query.go, v2.29.0): a field by its JSON or proto
+// name, a Timestamp in RFC 3339 or by its seconds and nanos, one value per
+// name. A form the gateway refused, an unknown parameter, or two forms that
+// disagree is a 400, so no query this cannot read changes the node.
+func (in *expireNodeInput) Resolve(ctx huma.Context) []error {
+	u := ctx.URL()
+
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return []error{huma.Error400BadRequest(err.Error())}
+	}
+
+	var (
+		errs     []error
+		disables []bool
+		whole    *time.Time
+		parts    bool
+		seconds  int64
+		nanos    int64
+	)
+
+	refuse := func(format string, a ...any) {
+		errs = append(errs, huma.Error400BadRequest(fmt.Sprintf(format, a...)))
+	}
+
+	for _, key := range slices.Sorted(maps.Keys(query)) {
+		path, values := gatewayQueryKey(key, query[key])
+
+		// The path's own field, by either name, was filtered out
+		// (query.go:57); queryMiddleware refuses nodeId.x, which was not.
+		if path[0] == "node_id" || path[0] == "nodeId" {
+			continue
+		}
+
+		name := strings.Join(path, ".")
+
+		if len(values) > 1 {
+			refuse("too many values for field %q: %s", name, strings.Join(values, ", "))
+
+			continue
+		}
+
+		value := values[0]
+
+		switch name {
+		case "disableExpiry", "disable_expiry":
+			v, err := strconv.ParseBool(value)
+			if err != nil {
+				refuse("parsing field %q: %v", name, err)
+
+				continue
+			}
+
+			disables = append(disables, v)
+		case "expiry":
+			t, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil {
+				refuse("parsing field %q: %v", name, err)
+
+				continue
+			}
+
+			// timestamppb.Timestamp.IsValid: years 1 to 9999.
+			if t = t.UTC(); t.Year() < 1 {
+				refuse("parsing field %q: %s before 0001-01-01", name, value)
+
+				continue
+			}
+
+			whole = &t
+		case "expiry.seconds", "expiry.nanos":
+			bits := 64
+			if name == "expiry.nanos" {
+				bits = 32
+			}
+
+			v, err := strconv.ParseInt(value, 10, bits)
+			if err != nil {
+				refuse("parsing field %q: %v", name, err)
+
+				continue
+			}
+
+			parts = true
+
+			if name == "expiry.seconds" {
+				seconds = v
+			} else {
+				nanos = v
+			}
+		default:
+			refuse("unknown query parameter %q", key)
+		}
+	}
+
+	// The gateway set the field once per name, in map order.
+	if len(disables) == 2 && disables[0] != disables[1] {
+		refuse("disableExpiry and disable_expiry differ")
+	}
+
+	if whole != nil && parts {
+		refuse("expiry given whole and by its fields")
+	}
+
+	if len(errs) > 0 {
+		return errs
+	}
+
+	if len(disables) > 0 {
+		in.queryDisable = &disables[0]
+	}
+
+	switch {
+	case whole != nil:
+		in.queryExpiry = whole
+	case parts:
+		t := time.Unix(seconds, nanos).UTC()
+		in.queryExpiry = &t
+	}
+
+	return nil
 }
 
 type renameNodeInput struct {
@@ -204,14 +355,19 @@ func registerNodeReadOps(api huma.API, b Backend) {
 		Tags:        []string{"Nodes"},
 		Security:    bearerAuth,
 	}, func(ctx context.Context, in *listNodesInput) (*listNodesOutput, error) {
-		nodes := b.State.ListNodes()
+		// One snapshot, so a failover mid-list cannot show a prefix under
+		// two routers or none.
+		snap := b.State.NodeSnapshot()
+
+		nodes := snap.ListNodes()
+
 		if in.User != "" {
 			user, err := b.State.GetUserByName(in.User)
 			if err != nil {
 				return nil, mapError("listing nodes", err)
 			}
 
-			nodes = b.State.ListNodesByUser(types.UserID(user.ID))
+			nodes = snap.ListNodesByUser(types.UserID(user.ID))
 		}
 
 		out := &listNodesOutput{}
@@ -229,7 +385,7 @@ func registerNodeReadOps(api huma.API, b Backend) {
 
 			// SubnetRoutes is the routes actively served, exit routes included.
 			n.SubnetRoutes = util.PrefixesToString(
-				append(b.State.GetNodePrimaryRoutes(node.ID()), node.ExitRoutes()...),
+				append(snap.PrimaryRoutesForNode(node.ID()), node.ExitRoutes()...),
 			)
 
 			out.Body.Nodes[i] = n
@@ -266,6 +422,11 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 		changes, err := b.State.DeleteNode(node)
 		b.Change(changes...)
 
+		// Another delete removed it after the lookup.
+		if errors.Is(err, state.ErrNodeNotInNodeStore) {
+			return nil, huma.Error404NotFound("node not found")
+		}
+
 		if err != nil {
 			return nil, huma.Error500InternalServerError("deleting node", err)
 		}
@@ -280,22 +441,39 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 		Summary:     "Expire node",
 		Tags:        []string{"Nodes"},
 		Security:    bearerAuth,
+		Parameters:  expireQueryParams,
 	}, func(ctx context.Context, in *expireNodeInput) (*nodeOutput, error) {
 		nodeID, err := parseNodeID(in.NodeID)
 		if err != nil {
 			return nil, err
 		}
 
-		// gRPC parity: disableExpiry => nil expiry (never expires); explicit
-		// expiry honoured; absent/zero body expires now. Both set is a 400.
-		var (
-			disableExpiry bool
-			customExpiry  *time.Time
-		)
+		// disableExpiry turns key expiry off and keeps the time, which v1
+		// shows as none; explicit expiry honoured; neither given expires now.
+		// Both set is a 400.
+		disableExpiry := in.queryDisable != nil && *in.queryDisable
+		customExpiry := in.queryExpiry
 
 		if in.Body != nil {
-			disableExpiry = in.Body.DisableExpiry
-			customExpiry = in.Body.Expiry
+			// A query and a body that disagree are no request to read either
+			// way.
+			if b := in.Body.DisableExpiry; b != nil {
+				if in.queryDisable != nil && *in.queryDisable != *b {
+					return nil, huma.Error400BadRequest("disableExpiry in the query and the body differ")
+				}
+
+				disableExpiry = disableExpiry || *b
+			}
+
+			// Two different times leave no safe guess; expiring now would lose
+			// the node.
+			if customExpiry != nil && in.Body.Expiry != nil && !customExpiry.Equal(*in.Body.Expiry) {
+				return nil, huma.Error400BadRequest("expiry in the query and the body differ")
+			}
+
+			if customExpiry == nil {
+				customExpiry = in.Body.Expiry
+			}
 		}
 
 		if disableExpiry && customExpiry != nil {
@@ -306,7 +484,7 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 
 		switch {
 		case disableExpiry:
-			node, nodeChange, expErr := b.State.SetNodeExpiry(nodeID, nil)
+			node, nodeChange, expErr := b.State.SetNodeKeyExpiryDisabled(nodeID, true)
 			b.Change(nodeChange)
 
 			if expErr != nil {
@@ -321,7 +499,8 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 			expiry = *customExpiry
 		}
 
-		node, nodeChange, err := b.State.SetNodeExpiry(nodeID, &expiry)
+		// As before key expiry could be turned off: the node expires.
+		node, nodeChange, err := b.State.ExpireNodeAt(nodeID, expiry)
 		b.Change(nodeChange)
 
 		if err != nil {
@@ -429,6 +608,11 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 				return nil, huma.Error400BadRequest("parsing route", parseErr)
 			}
 
+			maskErr := util.CheckRouteMasked(prefix)
+			if maskErr != nil {
+				return nil, huma.Error400BadRequest(prefix.String() + " " + maskErr.Error())
+			}
+
 			// One exit route implies both families, else the client won't
 			// annotate the node as an exit node.
 			if prefix == tsaddr.AllIPv4() || prefix == tsaddr.AllIPv6() {
@@ -476,25 +660,19 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 			return nil, mapError("looking up user", err)
 		}
 
-		node, nodeChange, err := b.State.HandleNodeFromAuthPath(
+		node, _, nodeChange, err := b.State.HandleNodeFromAuthPathBy(
+			ctx,
 			registrationID,
+			nil,
 			types.UserID(user.ID),
 			nil,
 			util.RegisterMethodCLI,
 		)
-		if err != nil {
-			b.Change(nodeChange)
-
-			return nil, mapError("registering node", err)
-		}
-
-		routeChange, err := b.State.AutoApproveRoutes(node)
-
 		// Empty changes are ignored by the change sink.
-		b.Change(nodeChange, routeChange)
+		b.Change(nodeChange)
 
 		if err != nil {
-			return nil, huma.Error500InternalServerError("auto approving routes", err)
+			return nil, mapError("registering node", err)
 		}
 
 		out := &nodeOutput{}
@@ -503,6 +681,7 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 		return out, nil
 	})
 
+	// TODO(0.33): remove with /api/v1. No CLI calls it since 0.30.
 	huma.Register(api, huma.Operation{
 		OperationID: "backfillNodeIPs",
 		Method:      http.MethodPost,
@@ -563,7 +742,11 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 		}
 
 		authRegReq := types.NewRegisterAuthRequest(regData)
-		b.State.SetAuthCacheEntry(registrationID, authRegReq)
+
+		err = b.State.SetAuthCacheEntry(registrationID, authRegReq)
+		if err != nil {
+			return nil, mapError("starting authentication", err)
+		}
 
 		// Synthetic echo; the real node is created later via the auth path
 		// from the cached registration data.
@@ -603,8 +786,9 @@ func nodeFromView(view types.NodeView) Node {
 		RegisterMethod:  registerMethodEnum(view.RegisterMethod()),
 		GivenName:       view.GivenName(),
 		Online:          view.IsOnline().Valid() && view.IsOnline().Get(),
-		ApprovedRoutes:  nonNilStrings(util.PrefixesToString(view.ApprovedRoutes().AsSlice())),
-		AvailableRoutes: nonNilStrings(util.PrefixesToString(view.AnnouncedRoutes())),
+		Ephemeral:       view.IsEphemeral(),
+		ApprovedRoutes:  nonNilStrings(util.PrefixViewToString(view.ApprovedRoutes())),
+		AvailableRoutes: nonNilStrings(util.PrefixViewToString(view.AnnouncedRoutes())),
 		SubnetRoutes:    []string{},
 		Tags:            nonNilStrings(view.Tags().AsSlice()),
 	}
@@ -623,8 +807,8 @@ func nodeFromView(view types.NodeView) Node {
 		n.LastSeen = &ls
 	}
 
-	if view.Expiry().Valid() {
-		exp := view.Expiry().Get()
+	// A node with key expiry off shows none, as before the switch existed.
+	if exp, ok := view.KeyExpiry(); ok {
 		n.Expiry = &exp
 	}
 
@@ -696,6 +880,11 @@ func cmpNodeID(a, b string) int {
 }
 
 func parseNodeID(s string) (types.NodeID, error) {
+	err := refuseLeadingZero(s, "node_id")
+	if err != nil {
+		return 0, err
+	}
+
 	id, err := strconv.ParseUint(s, 10, 64)
 	if err != nil {
 		return 0, huma.Error400BadRequest(

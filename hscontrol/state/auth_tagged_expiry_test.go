@@ -1,16 +1,22 @@
 package state
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
+	"net/netip"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/db"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"tailscale.com/tailcfg"
@@ -27,7 +33,7 @@ func TestTaggedReauthKeepsNilExpiry(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
 	require.NoError(t, err)
 
 	user := database.CreateUserForTest("reauth-user")
@@ -39,7 +45,7 @@ func TestTaggedReauthKeepsNilExpiry(t *testing.T) {
 
 	require.NoError(t, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -80,7 +86,7 @@ func TestTaggedReauthKeepsNilExpiry(t *testing.T) {
 	}
 
 	authID := types.MustAuthID()
-	s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(regData))
+	require.NoError(t, s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(regData)))
 
 	finalNode, _, err := s.HandleNodeFromAuthPath(
 		authID,
@@ -114,7 +120,7 @@ func TestTaggedReauthWithReusedUserPAK(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -124,7 +130,7 @@ func TestTaggedReauthWithReusedUserPAK(t *testing.T) {
 	_, err = s.SetPolicy([]byte(policy))
 	require.NoError(t, err)
 
-	// One-shot, user-owned PAK: `headscale preauthkeys create -u 1`.
+	// One-shot, user-owned PAK: `headscale auth keys create <user>`.
 	pak, err := s.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
 	require.NoError(t, err)
 
@@ -144,7 +150,7 @@ func TestTaggedReauthWithReusedUserPAK(t *testing.T) {
 	require.True(t, first.Valid())
 	nodeID := first.ID()
 
-	// `headscale nodes tag -t tag:foo`: convert to a tagged node. This clears
+	// `headscale nodes tags set <node> tag:foo`: convert to a tagged node. This clears
 	// both UserID and User (state.SetNodeTags), diverging the node's ownership
 	// from the still-user-owned PAK.
 	tagged, _, err := s.SetNodeTags(nodeID, []string{"tag:foo"})
@@ -177,7 +183,7 @@ func reregisterExpiredUserNodeWithSpentKey(t *testing.T, sameNodeKey bool) (type
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -229,13 +235,11 @@ func TestExpiredUserNodeReusedOneShotKey_RotatedNodeKey(t *testing.T) {
 
 // TestExpiredUserNodeReusedOneShotKey_SameNodeKey: the security boundary must
 // not depend on the client rotating its node key. An expired node re-using its
-// node key must still re-validate the key, otherwise a spent one-shot key
-// silently re-authorises it.
+// node key is asked for a new one, so a spent one-shot key never re-authorises
+// it.
 func TestExpiredUserNodeReusedOneShotKey_SameNodeKey(t *testing.T) {
 	_, err := reregisterExpiredUserNodeWithSpentKey(t, true)
-	require.Error(t, err,
-		"expired node re-registering with the same node key must re-validate its key")
-	require.Contains(t, err.Error(), "authkey already used")
+	require.ErrorIs(t, err, ErrNodeKeyExpired)
 }
 
 // TestReusableUserPAKReauthOnTaggedNodeNoDuplicate guards against a reusable
@@ -245,7 +249,7 @@ func TestReusableUserPAKReauthOnTaggedNodeNoDuplicate(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -279,18 +283,34 @@ func TestReusableUserPAKReauthOnTaggedNodeNoDuplicate(t *testing.T) {
 	require.Equal(t, 1, s.ListNodes().Len(), "machine must map to exactly one node")
 }
 
-// TestTaggedPAKReauthConvertsUserOwnedNode ensures presenting a tagged pre-auth
-// key for a machine that already has a user-owned node converts that node in
-// place (same machine, new ownership) rather than creating a duplicate.
+// TestTaggedPAKReauthConvertsUserOwnedNode ensures logging in with a tagged
+// pre-auth key on a machine that already has a user-owned node converts that
+// node in place (same machine, new ownership) rather than creating a duplicate, whether
+// or not the key records who created it.
 func TestTaggedPAKReauthConvertsUserOwnedNode(t *testing.T) {
+	for _, withCreator := range []bool{false, true} {
+		t.Run(fmt.Sprintf("creator=%t", withCreator), func(t *testing.T) {
+			testTaggedPAKReauthConvertsUserOwnedNode(t, withCreator)
+		})
+	}
+}
+
+func testTaggedPAKReauthConvertsUserOwnedNode(t *testing.T, withCreator bool) {
+	t.Helper()
+
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
 	user := s.CreateUserForTest("owner")
+
+	var creator *types.UserID
+	if withCreator {
+		creator = s.CreateUserForTest("admin").TypedID()
+	}
 
 	userPak, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
 	require.NoError(t, err)
@@ -308,12 +328,14 @@ func TestTaggedPAKReauthConvertsUserOwnedNode(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, owned.IsTagged(), "precondition: node is user-owned")
 
-	// A tags-only key re-registers the same machine (same node key).
-	taggedPak, err := s.CreatePreAuthKey(nil, true, false, nil, []string{"tag:foo"})
+	// A tagged key logs the same machine in again with a new node key, as
+	// --force-reauth does; under its own node key the node would only wake.
+	taggedPak, err := s.CreatePreAuthKey(creator, true, false, nil, []string{"tag:foo"})
 	require.NoError(t, err)
 
 	convReq := regReq
 	convReq.Auth = &tailcfg.RegisterResponseAuth{AuthKey: taggedPak.Key}
+	convReq.NodeKey = key.NewNode().Public()
 
 	converted, _, err := s.HandleNodeFromPreAuthKey(convReq, machineKey.Public())
 	require.NoError(t, err)
@@ -332,7 +354,7 @@ func registerTwoUsersOnOneMachine(t *testing.T) (*State, key.MachinePublic, type
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -367,49 +389,140 @@ func registerTwoUsersOnOneMachine(t *testing.T) (*State, key.MachinePublic, type
 // so the registration is rejected rather than converting an arbitrary one and
 // orphaning the rest.
 func TestTaggedPAKReauthRejectsAmbiguousMultiUserNode(t *testing.T) {
-	s, mk, _ := registerTwoUsersOnOneMachine(t)
+	for _, withCreator := range []bool{false, true} {
+		t.Run(fmt.Sprintf("creator=%t", withCreator), func(t *testing.T) {
+			s, mk, n1 := registerTwoUsersOnOneMachine(t)
 
-	taggedPak, err := s.CreatePreAuthKey(nil, true, false, nil, []string{"tag:foo"})
-	require.NoError(t, err)
+			// A key created by one of the two owners is still a tagged key.
+			var creator *types.UserID
 
-	_, _, err = s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
-		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: taggedPak.Key},
-		NodeKey:  key.NewNode().Public(),
-		Hostinfo: &tailcfg.Hostinfo{Hostname: "multi"},
-		Expiry:   time.Now().Add(24 * time.Hour),
-	}, mk)
-	require.ErrorIs(t, err, ErrAmbiguousNodeOwnership)
-	require.Equal(t, 2, s.ListNodes().Len(), "no node created or converted on rejection")
+			if withCreator {
+				nv, ok := s.GetNodeByID(n1)
+				require.True(t, ok)
+
+				creator = new(types.UserID(nv.UserID().Get()))
+			}
+
+			taggedPak, err := s.CreatePreAuthKey(creator, true, false, nil, []string{"tag:foo"})
+			require.NoError(t, err)
+
+			_, _, err = s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+				Auth:     &tailcfg.RegisterResponseAuth{AuthKey: taggedPak.Key},
+				NodeKey:  key.NewNode().Public(),
+				Hostinfo: &tailcfg.Hostinfo{Hostname: "multi"},
+				Expiry:   time.Now().Add(24 * time.Hour),
+			}, mk)
+			require.ErrorIs(t, err, ErrAmbiguousNodeOwnership)
+			require.Equal(t, 2, s.ListNodes().Len(), "no node created or converted on rejection")
+		})
+	}
 }
 
-// TestAuthPathRejectsTaggedAndUserCoexistence: if a machine key ends up with
-// both a tagged node and a user-owned node (impossible per validateNodeOwnership,
-// but reachable by tagging one node of a multi-user device via the admin path),
-// an OIDC re-auth must reject rather than silently converting the tagged node
-// and orphaning the user-owned one.
-func TestAuthPathRejectsTaggedAndUserCoexistence(t *testing.T) {
+// TestAuthPathOnTaggedMachine: a login on a machine with a tagged node and
+// another user's node re-authenticates the tagged node only for the user it
+// was tagged from; anyone else gets a device of their own, even under the
+// tagged node's node key.
+func TestAuthPathOnTaggedMachine(t *testing.T) {
 	s, mk, n1 := registerTwoUsersOnOneMachine(t)
 
-	// Tag one of the two user-owned nodes -> {0: tagged, u2: user-owned} coexist.
 	_, err := s.SetPolicy([]byte(`{"tagOwners":{"tag:foo":["u1@"]}}`))
 	require.NoError(t, err)
 	tagged, _, err := s.SetNodeTags(n1, []string{"tag:foo"})
 	require.NoError(t, err)
 	require.True(t, tagged.IsTagged())
 
-	// A third user authenticates the same machine via OIDC.
-	u3 := s.CreateUserForTest("u3")
-	regData := &types.RegistrationData{
-		MachineKey: mk,
-		NodeKey:    key.NewNode().Public(),
-		Hostname:   "multi",
-		Hostinfo:   &tailcfg.Hostinfo{Hostname: "multi"},
-	}
-	authID := types.MustAuthID()
-	s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(regData))
+	login := func(user *types.User, nodeKey key.NodePublic) (types.NodeView, error) {
+		t.Helper()
 
-	_, _, err = s.HandleNodeFromAuthPath(authID, types.UserID(u3.ID), nil, util.RegisterMethodOIDC)
-	require.ErrorIs(t, err, ErrAmbiguousNodeOwnership)
+		authID := types.MustAuthID()
+		require.NoError(t, s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(&types.RegistrationData{
+			MachineKey: mk,
+			NodeKey:    nodeKey,
+			Hostname:   "multi",
+			Hostinfo:   &tailcfg.Hostinfo{Hostname: "multi"},
+		})))
+
+		node, _, err := s.HandleNodeFromAuthPath(authID, types.UserID(user.ID), nil, util.RegisterMethodOIDC)
+
+		return node, err
+	}
+
+	u3 := s.CreateUserForTest("u3")
+	other, err := login(u3, tagged.NodeKey())
+	require.NoError(t, err)
+	assert.NotEqual(t, n1, other.ID(), "another user gets a device of their own")
+	assert.Equal(t, u3.ID, other.UserID().Get())
+
+	current, ok := s.GetNodeByID(n1)
+	require.True(t, ok)
+	assert.True(t, current.IsTagged(), "the tagged node is untouched")
+
+	u1, err := s.GetUserByName("u1")
+	require.NoError(t, err)
+
+	claimed, err := login(u1, key.NewNode().Public())
+	require.NoError(t, err)
+	assert.Equal(t, n1, claimed.ID(), "the user it was tagged from takes it back")
+	assert.False(t, claimed.IsTagged())
+	assert.Equal(t, 3, s.ListNodes().Len())
+}
+
+// TestUserKeyOnLoginJoinedTaggedNode: an admin-tagged node that joined by
+// login records no former owner, so no user key speaks for it. Under its own
+// node key a key only wakes it; under a new one each user gets a device of
+// their own.
+func TestUserKeyOnLoginJoinedTaggedNode(t *testing.T) {
+	s := newRetagTestState(t)
+	owner := s.CreateUserForTest("login-owner")
+	machineKey := key.NewMachine().Public()
+	nodeKey := key.NewNode().Public()
+
+	authID := types.MustAuthID()
+	require.NoError(t, s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(&types.RegistrationData{
+		MachineKey: machineKey,
+		NodeKey:    nodeKey,
+		Hostname:   "login-node",
+		Hostinfo:   &tailcfg.Hostinfo{Hostname: "login-node"},
+	})))
+	joined, _, err := s.HandleNodeFromAuthPath(authID, types.UserID(owner.ID), nil, util.RegisterMethodOIDC)
+	require.NoError(t, err)
+
+	_, err = s.SetPolicy([]byte(`{"tagOwners":{"tag:prod":["login-owner@"]}}`))
+	require.NoError(t, err)
+	_, _, err = s.SetNodeTags(joined.ID(), []string{"tag:prod"})
+	require.NoError(t, err)
+
+	for _, user := range []*types.User{owner, s.CreateUserForTest("login-other")} {
+		pak, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+		require.NoError(t, err)
+
+		register := func(nk key.NodePublic) types.NodeView {
+			t.Helper()
+
+			node, _, err := s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+				Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pak.Key},
+				NodeKey:  nk,
+				Hostinfo: &tailcfg.Hostinfo{Hostname: "login-node"},
+			}, machineKey)
+			require.NoError(t, err)
+
+			return node
+		}
+
+		woken := register(nodeKey)
+		assert.Equal(t, joined.ID(), woken.ID(), "%s: its own node key wakes it", user.Name)
+		assert.True(t, woken.IsTagged())
+
+		own := register(key.NewNode().Public())
+		assert.NotEqual(t, joined.ID(), own.ID(), "%s: a device of its own", user.Name)
+		assert.Equal(t, user.ID, own.UserID().Get())
+	}
+
+	current, ok := s.GetNodeByID(joined.ID())
+	require.True(t, ok)
+	assert.True(t, current.IsTagged(), "the tagged node is untouched")
+	assert.Equal(t, nodeKey, current.NodeKey())
+	assert.Equal(t, 3, s.ListNodes().Len())
 }
 
 // seededTaggedNode holds the identity of a node seeded into the genuinely
@@ -439,7 +552,7 @@ func seedTagOwnedNode(t *testing.T, tags []string, createdByName string) seededT
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
 	require.NoError(t, err)
 
 	seedUser := database.CreateUserForTest("seed")
@@ -459,18 +572,22 @@ func seedTagOwnedNode(t *testing.T, tags []string, createdByName string) seededT
 
 	require.NoError(t, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
 	// Genuinely tag-owned: tags set, UserID nil. UserID nil indexes the node
 	// under userID 0, so HandleNodeFromAuthPath takes the convert-from-tag
-	// branch — the path the issue exercises. User mirrors createdBy.
+	// branch — the path the issue exercises. User mirrors createdBy. It joined
+	// by login, so it carries no auth key.
 	seeded, ok := s.nodeStore.UpdateNode(node.ID, func(n *types.Node) {
 		n.Tags = tags
 		n.UserID = nil
 		n.User = createdBy
 		n.Expiry = nil
+		n.RegisterMethod = util.RegisterMethodOIDC
+		n.AuthKeyID = nil
+		n.AuthKey = nil
 	})
 	require.True(t, ok)
 	require.True(t, seeded.IsTagged(), "precondition: node must be tagged")
@@ -486,7 +603,7 @@ func (n seededTaggedNode) reopen(t *testing.T) types.NodeView {
 
 	require.NoError(t, n.s.Close())
 
-	s2, err := NewState(n.cfg)
+	s2, err := NewState(t.Context(), n.cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s2.Close() })
 
@@ -517,7 +634,7 @@ func (n seededTaggedNode) reauth(t *testing.T, authUser *types.User, requestTags
 	rd.Expiry = clientExpiry
 
 	authID := types.MustAuthID()
-	n.s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(&rd))
+	require.NoError(t, n.s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(&rd)))
 
 	node, _, err := n.s.HandleNodeFromAuthPath(
 		authID,
@@ -706,8 +823,8 @@ func TestTaggedReauthUntagReturnsToAuthUser(t *testing.T) {
 }
 
 // TestTaggedReauthUntagClearsEphemeralAuthKey guards the interactive-path mirror
-// of the #3370 ephemeral bug: a node created by a tagged *ephemeral* pre-auth
-// key, then untagged via an interactive re-auth, must not keep the ephemeral key
+// of the #3370 ephemeral bug: a node joined with a user's tagged *ephemeral*
+// pre-auth key, then untagged via their interactive re-auth, must not keep the ephemeral key
 // reference. Otherwise it stays IsEphemeral() and is garbage-collected on its
 // next disconnect, silently deleting the user's just-claimed device — and the
 // stale reference survives a control-plane restart via the reloaded AuthKeyID.
@@ -720,14 +837,16 @@ func TestTaggedReauthUntagClearsEphemeralAuthKey(t *testing.T) {
 
 	// Attach a tagged, ephemeral auth key to the seeded node (the shape a
 	// `tailscale up --authkey <ephemeral tagged key>` node has).
-	ephKey, err := n.s.CreatePreAuthKey(nil, false, true /*ephemeral*/, nil, []string{"tag:foo"})
+	ephKey, err := n.s.CreatePreAuthKey(alice.TypedID(), false, true /*ephemeral*/, nil, []string{"tag:foo"})
 	require.NoError(t, err)
 	pak, err := n.s.GetPreAuthKeyByID(ephKey.ID)
 	require.NoError(t, err)
 
 	seeded, ok := n.s.nodeStore.UpdateNode(n.id, func(nd *types.Node) {
+		nd.RegisterMethod = util.RegisterMethodAuthKey
 		nd.AuthKey = pak.AsCredential()
 		nd.AuthKeyID = &pak.ID
+		nd.Ephemeral = pak.Ephemeral
 	})
 	require.True(t, ok)
 	require.True(t, seeded.IsEphemeral(), "precondition: node is ephemeral (tagged ephemeral key)")
@@ -868,7 +987,7 @@ func TestIssue3371_TaggedNodeInteractiveReloginAfterLogout(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
 	require.NoError(t, err)
 
 	user := database.CreateUserForTest("interactive-user")
@@ -879,7 +998,7 @@ func TestIssue3371_TaggedNodeInteractiveReloginAfterLogout(t *testing.T) {
 
 	require.NoError(t, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -918,7 +1037,7 @@ func TestIssue3371_TaggedNodeInteractiveReloginAfterLogout(t *testing.T) {
 		},
 	}
 	authID := types.MustAuthID()
-	s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(regData))
+	require.NoError(t, s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(regData)))
 
 	relogged, _, err := s.HandleNodeFromAuthPath(
 		authID, types.UserID(user.ID), nil, util.RegisterMethodOIDC,
@@ -942,7 +1061,7 @@ func TestIssue3371_TaggedNodePastExpirySelfHealsOnReregister(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 
 	_, err = s.SetPolicy([]byte(`{"tagOwners":{"tag:foo":["tagger@"]}}`))
@@ -971,14 +1090,14 @@ func TestIssue3371_TaggedNodePastExpirySelfHealsOnReregister(t *testing.T) {
 	// Restart: reload State from the same database file.
 	require.NoError(t, s.Close())
 
-	s2, err := NewState(cfg)
+	s2, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s2.Close() })
 
 	reloaded, ok := s2.GetNodeByID(nodeID)
 	require.True(t, ok)
-	require.True(t, reloaded.IsExpired(),
-		"precondition: a persisted past expiry survives restart and re-triggers the lockout")
+	require.False(t, reloaded.IsExpired(),
+		"a tagged node's key expiry is off, so a stale past expiry does not lock it out")
 
 	// Re-register (rotating the node key). The stale past expiry must be cleared.
 	reregReq := tailcfg.RegisterRequest{
@@ -991,54 +1110,54 @@ func TestIssue3371_TaggedNodePastExpirySelfHealsOnReregister(t *testing.T) {
 	require.True(t, healed.IsTagged(), "node stays tagged")
 	require.False(t, healed.IsExpired(),
 		"issue #3371: re-registration must self-heal a tagged node broken by an older version")
-	require.Nil(t, healed.AsStruct().Expiry,
-		"issue #3371: self-healed tagged node must have key-expiry disabled (DB NULL)")
+	require.True(t, healed.KeyExpiryDisabled(),
+		"issue #3371: a tagged node keeps key expiry off")
 	require.Equal(t, nodeID, healed.ID(), "must be the same node")
 }
 
-// TestIssue3371_ExpiredTaggedNodeSameSpentKeyNotRevalidated is the gating test
-// for the isExpired-gate exclusion (state.go: `&& !existingNodeSameUser.IsTagged()`).
-// A tagged node carrying a stale PAST expiry, re-registering with the SAME
-// single-use key and the SAME node key (no rotation), must take the
-// skip-validation fast path — otherwise the spent key is re-validated and
-// rejected with "authkey already used", the exact lockout #3371 fixes. Without
-// the tagged exclusion this fails; with it the node self-heals. The neighbours
-// all rotate the node key or use a reusable key, so validation runs regardless
-// and none probes this fast-path exclusion.
-func TestIssue3371_ExpiredTaggedNodeSameSpentKeyNotRevalidated(t *testing.T) {
-	s := newRetagTestState(t)
+func TestExpiredTaggedNodeRequiresValidPreAuthKey(t *testing.T) {
+	for _, reusable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reusable=%t", reusable), func(t *testing.T) {
+			s := newRetagTestState(t)
+			pak, err := s.CreatePreAuthKey(nil, reusable, false, nil, []string{"tag:foo"})
+			require.NoError(t, err)
+			c := registerForPAKRereg(t, s, pak)
+			past := time.Now().Add(-time.Hour)
+			_, _, err = s.ExpireNodeAt(c.node.ID(), past)
+			require.NoError(t, err)
+			nsBefore, rowBefore := c.fields(t)
+			require.Equal(t, past.UnixNano(), nsBefore.Expiry)
+			require.Equal(t, nsBefore, rowBefore)
 
-	// Single-use tagged key.
-	pak, err := s.CreatePreAuthKey(nil, false, false, nil, []string{"tag:foo"})
-	require.NoError(t, err)
+			_, _, err = s.HandleNodeFromPreAuthKey(c.regReq, c.machineKey)
+			require.ErrorIs(t, err, ErrNodeKeyExpired, "the old node key is answered first")
 
-	machineKey := key.NewMachine()
-	nodeKey := key.NewNode()
-	regReq := tailcfg.RegisterRequest{
-		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pak.Key},
-		NodeKey:  nodeKey.Public(),
-		Hostinfo: &tailcfg.Hostinfo{Hostname: "spent-tagged"},
+			req := c.regReq
+			req.NodeKey = key.NewNode().Public()
+
+			node, _, err := s.HandleNodeFromPreAuthKey(req, c.machineKey)
+			if !reusable {
+				require.ErrorIs(t, err, types.PAKError("authkey already used"))
+				nsAfter, rowAfter := c.fields(t)
+				require.Equal(t, nsBefore, nsAfter, "a spent key must leave the node expired")
+				require.Equal(t, rowBefore, rowAfter, "a spent key must leave the row expired")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, c.node.ID(), node.ID())
+			require.True(t, node.KeyExpiryDisabled(), "a valid tagged key turns key expiry off")
+			require.False(t, node.IsExpired(), "a valid key renews the node")
+			current, ok := s.GetNodeByID(c.node.ID())
+			require.True(t, ok)
+			require.False(t, current.IsExpired())
+
+			stored, err := s.db.GetNodeByID(c.node.ID())
+			require.NoError(t, err)
+			require.False(t, stored.IsExpired())
+		})
 	}
-	node, _, err := s.HandleNodeFromPreAuthKey(regReq, machineKey.Public())
-	require.NoError(t, err)
-	require.True(t, node.IsTagged())
-
-	// Stale past (logout) expiry, and the single-use key is now spent.
-	past := time.Now().Add(-1 * time.Hour)
-	_, ok := s.nodeStore.UpdateNode(node.ID(), func(n *types.Node) {
-		n.Expiry = &past
-	})
-	require.True(t, ok)
-
-	// Re-register with the SAME key and the SAME node key (no rotation). The
-	// tagged exclusion from the isExpired gate must let this skip validation, so
-	// the spent single-use key is not rejected.
-	healed, _, err := s.HandleNodeFromPreAuthKey(regReq, machineKey.Public())
-	require.NoError(t, err,
-		"a tagged node with a stale past expiry must skip re-validation of its spent key")
-	require.False(t, healed.IsExpired(), "stale expiry cleared")
-	require.Nil(t, healed.AsStruct().Expiry, "tagged node key-expiry disabled")
-	require.Equal(t, node.ID(), healed.ID())
 }
 
 // TestTaggedPAKReauthRetagsExistingTaggedNode reproduces issue #3370: an
@@ -1063,7 +1182,7 @@ func TestTaggedPAKReauthRetagsExistingTaggedNode(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -1136,7 +1255,7 @@ func TestTaggedPAKReauthRetagsExistingTaggedNode(t *testing.T) {
 // TestTaggedPAKReauthSameKeyPreservesTags is the counterpart constraint to
 // #3370: re-authenticating with the *same* tagged key must NOT clobber the
 // node's current tags, even after an admin retagged it via
-// `headscale nodes tag`. This is the unit-level guard for the integration
+// `headscale nodes tags set`. This is the unit-level guard for the integration
 // test TestTagsAuthKeyWithTagAdminOverrideReauthPreserves (admin decisions are
 // authoritative), and it is why the retag discriminator must key on the
 // pre-auth key's *identity* (a different key) rather than on "validation ran"
@@ -1146,12 +1265,13 @@ func TestTaggedPAKReauthSameKeyPreservesTags(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
-	// tag:admin must be permitted for the admin SetNodeTags call.
-	_, err = s.SetPolicy([]byte(`{"tagOwners":{"tag:admin":["admin@"]}}`))
+	// tag:admin must be permitted for the admin SetNodeTags call, and the
+	// key's tag:orig defined for the key to register.
+	_, err = s.SetPolicy([]byte(`{"tagOwners":{"tag:admin":["admin@"],"tag:orig":[]}}`))
 	require.NoError(t, err)
 
 	// Reusable tagged key (the shape used by the admin-override integration
@@ -1188,57 +1308,122 @@ func TestTaggedPAKReauthSameKeyPreservesTags(t *testing.T) {
 		"re-authenticating with the same key must preserve the admin-assigned tags")
 }
 
-// TestTaggedPAKReauthSpentKeySameNodeKeyRejected pins the authorization boundary
-// the retag must respect: presenting a *spent* single-use tagged key to retag an
-// already-tagged node must be rejected, even when the client reuses its node key
-// (the skip-validation fast path). Without forcing validation on a retag, a
-// used/revoked/expired tagged credential could still apply its tags — replaying
-// a dead key to escalate a machine onto a tag, and defeating key revocation. The
-// existing isExpired comment already declares the boundary "must not depend on
-// the client rotating its key"; retag must honour the same rule.
-func TestTaggedPAKReauthSpentKeySameNodeKeyRejected(t *testing.T) {
-	s := newRetagTestState(t)
-
-	// KEY1: single-use tag:tag1, used to register.
-	key1, err := s.CreatePreAuthKey(nil, false, false, nil, []string{"tag:tag1"})
-	require.NoError(t, err)
-
-	machineKey := key.NewMachine()
-	nodeKey := key.NewNode()
-	regReq := tailcfg.RegisterRequest{
-		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: key1.Key},
-		NodeKey:  nodeKey.Public(),
-		Hostinfo: &tailcfg.Hostinfo{Hostname: "retag-node"},
+// TestPAKRestartPresentingAnotherKey: tsnet programs, containerboot and a
+// --config auth key send the configured key on every start, under the node
+// key the node already has, and after a key rotation it is not the key the
+// node joined with. As on SaaS (servertest/testdata/steps/reauth-wake*.hujson)
+// the restart only wakes the node: the key is not judged, not spent and
+// changes nothing. A new node key still needs a valid key.
+func TestPAKRestartPresentingAnotherKey(t *testing.T) {
+	tjoda, cache := []string{"tag:tjoda"}, []string{"tag:cache"}
+	expire := func(t *testing.T, s *State, _, other uint64) {
+		t.Helper()
+		require.NoError(t, s.ExpirePreAuthKey(other))
 	}
-	first, _, err := s.HandleNodeFromPreAuthKey(regReq, machineKey.Public())
-	require.NoError(t, err)
-	require.Equal(t, []string{"tag:tag1"}, first.Tags().AsSlice())
+	revoke := func(t *testing.T, s *State, _, other uint64) {
+		t.Helper()
+		require.NoError(t, s.RevokePreAuthKey(other))
+	}
+	expireBoth := func(t *testing.T, s *State, join, other uint64) {
+		t.Helper()
+		require.NoError(t, s.ExpirePreAuthKey(join))
+		require.NoError(t, s.ExpirePreAuthKey(other))
+	}
 
-	// KEY2: single-use tag:tag2, spent elsewhere so it is already Used.
-	key2, err := s.CreatePreAuthKey(nil, false, false, nil, []string{"tag:tag2"})
-	require.NoError(t, err)
-	_, _, err = s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
-		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: key2.Key},
-		NodeKey:  key.NewNode().Public(),
-		Hostinfo: &tailcfg.Hostinfo{Hostname: "other-node"},
-	}, key.NewMachine().Public())
-	require.NoError(t, err)
+	tests := []struct {
+		name      string
+		joinTags  []string // nil joins with a user key
+		otherTags []string // nil with otherUser is a user's untagged key
+		otherUser bool
+		spend     bool // a sibling joins with the key first
+		spoil     func(t *testing.T, s *State, join, other uint64)
+	}{
+		{"same tags, spent", tjoda, tjoda, false, true, nil},
+		{"same tags, spent and expired", tjoda, tjoda, false, true, expire},
+		{"same tags, expired", tjoda, tjoda, false, false, expire},
+		{"same tags, revoked", tjoda, tjoda, false, false, revoke},
+		{"same tags, user's tagged key spent and expired, own key expired", tjoda, tjoda, true, true, expireBoth},
+		{"same tags, unused", tjoda, tjoda, false, false, nil},
+		{"other tags, unused", tjoda, cache, false, false, nil},
+		{"other tags, spent", tjoda, cache, false, true, nil},
+		{"user's key on tagged node, unused", tjoda, nil, true, false, nil},
+		{"tagged key on user node, unused", nil, tjoda, false, false, nil},
+		{"tagged key on user node, spent", nil, tjoda, false, true, nil},
+	}
 
-	// Re-register the FIRST node with the now-spent KEY2, REUSING its node key
-	// (no rotation) so it targets the skip-validation fast path. A spent key must
-	// be rejected, and the node's tags must be unchanged.
-	reReg := regReq
-	reReg.Auth = &tailcfg.RegisterResponseAuth{AuthKey: key2.Key}
-	// reReg.NodeKey stays nodeKey (same) -> fast path.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newRetagTestState(t)
+			user := s.CreateUserForTest("owner").TypedID()
 
-	_, _, err = s.HandleNodeFromPreAuthKey(reReg, machineKey.Public())
-	require.Error(t, err, "a spent tagged key must not be able to retag on the fast path")
-	require.Contains(t, err.Error(), "authkey already used")
+			var joinUser, otherUser *types.UserID
+			if tt.joinTags == nil {
+				joinUser = user
+			}
 
-	after, ok := s.GetNodeByID(first.ID())
-	require.True(t, ok)
-	require.Equal(t, []string{"tag:tag1"}, after.Tags().AsSlice(),
-		"a rejected spent key must not have applied its tags")
+			if tt.otherUser {
+				otherUser = user
+			}
+
+			join, err := s.CreatePreAuthKey(joinUser, false, false, nil, tt.joinTags)
+			require.NoError(t, err)
+
+			c := registerForPAKRereg(t, s, join)
+
+			other, err := s.CreatePreAuthKey(otherUser, false, false, nil, tt.otherTags)
+			require.NoError(t, err)
+
+			joinNew := func() error {
+				_, _, err := s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+					Auth:     &tailcfg.RegisterResponseAuth{AuthKey: other.Key},
+					NodeKey:  key.NewNode().Public(),
+					Hostinfo: &tailcfg.Hostinfo{Hostname: "new"},
+				}, key.NewMachine().Public())
+
+				return err
+			}
+
+			if tt.spend {
+				require.NoError(t, joinNew())
+			}
+
+			if tt.spoil != nil {
+				tt.spoil(t, s, join.ID, other.ID)
+			}
+
+			restart := c.regReq
+			restart.Hostinfo = &tailcfg.Hostinfo{Hostname: "h0"}
+			restart.Auth = &tailcfg.RegisterResponseAuth{AuthKey: other.Key}
+			nsBefore, rowBefore := c.fields(t)
+
+			node, _, err := s.HandleNodeFromPreAuthKey(restart, c.machineKey)
+			require.NoError(t, err, "a restart under the node's own node key must not judge the key it sends")
+			require.Equal(t, c.node.ID(), node.ID())
+
+			nsAfter, rowAfter := c.fields(t)
+			require.Equal(t, nsBefore, nsAfter, "the key a restart sends must not change the node")
+			require.Equal(t, rowBefore, rowAfter, "the key a restart sends must not change the row")
+
+			stored, err := s.GetPreAuthKeyByID(other.ID)
+			require.NoError(t, err)
+			require.Equal(t, tt.spend, stored.Used, "a restart must not spend the key it sends")
+
+			if !tt.spend && tt.spoil == nil {
+				require.NoError(t, joinNew(), "the key a restart sent must still join a new device")
+
+				return
+			}
+
+			login := restart
+			login.NodeKey = key.NewNode().Public()
+			_, _, err = s.HandleNodeFromPreAuthKey(login, c.machineKey)
+			require.ErrorAs(t, err, new(types.PAKError), "a new node key needs a valid key")
+
+			nsAfter, rowAfter = c.fields(t)
+			require.Equal(t, nsBefore, nsAfter, "a refused login must not change the node")
+			require.Equal(t, rowBefore, rowAfter, "a refused login must not change the row")
+		})
+	}
 }
 
 // retagReauthCase drives the #3370 retag scenario with configurable key shapes
@@ -1296,16 +1481,6 @@ func TestTaggedPAKReauthReusableKeyRetags(t *testing.T) {
 	require.Equal(t, []string{"tag:tag2"}, second.Tags().AsSlice())
 }
 
-// TestTaggedPAKReauthDifferentKeySameNodeKey: retag must fire even when the
-// client reuses its node key (no rotation). The trigger is key identity,
-// decoupled from NodeKey rotation.
-func TestTaggedPAKReauthDifferentKeySameNodeKey(t *testing.T) {
-	s := newRetagTestState(t)
-	_, second := retagReauthCase(t, s,
-		[]string{"tag:tag1"}, []string{"tag:tag2"}, nil, nil, false, false /*same node key*/)
-	require.Equal(t, []string{"tag:tag2"}, second.Tags().AsSlice())
-}
-
 // TestTaggedPAKReauthSameSingleUseKeySameNodeKeyPreservesTags guards the #2830
 // container-restart permutation for a tags-only single-use key: presenting the
 // SAME (already-used) single-use key with the SAME node key must take the
@@ -1343,7 +1518,7 @@ func TestTaggedPAKReauthSameSingleUseKeySameNodeKeyPreservesTags(t *testing.T) {
 }
 
 // TestTaggedPAKReauthUserScopedKeyRetags: a user-scoped tagged key
-// (User != nil, the `headscale preauthkeys create -u <user> --tags` shape)
+// (User != nil, the shape 0.29's preauthkeys create made from a user and tags)
 // exercises the pak.User != nil branch of findExistingNodeForPAK, a different
 // lookup path from tags-only keys. It must still retag.
 func TestTaggedPAKReauthUserScopedKeyRetags(t *testing.T) {
@@ -1389,6 +1564,7 @@ func TestExpiredTaggedNodeReauthRetags(t *testing.T) {
 	past := time.Now().Add(-1 * time.Hour)
 	_, ok := s.nodeStore.UpdateNode(first.ID(), func(n *types.Node) {
 		n.Expiry = &past
+		n.KeyExpiryDisabled = false
 	})
 	require.True(t, ok)
 
@@ -1403,8 +1579,8 @@ func TestExpiredTaggedNodeReauthRetags(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"tag:tag2"}, second.Tags().AsSlice(),
 		"an expired (stale logout stamp) tagged node must retag on fresh-key re-auth")
-	require.Nil(t, second.AsStruct().Expiry,
-		"retag must clear a stale expiry: the node is tagged and tagged nodes never expire")
+	require.True(t, second.KeyExpiryDisabled(),
+		"a tagged key turns key expiry off, as on Tailscale SaaS")
 	require.False(t, second.IsExpired(),
 		"a retagged node must not remain expired")
 }
@@ -1415,7 +1591,9 @@ func TestExpiredTaggedNodeReauthRetags(t *testing.T) {
 // is a node property, not tied to the auth key, so re-keying an already-tagged
 // node with a different key must retag it WITHOUT wiping that future expiry.
 // Only a stale PAST expiry is cleared (see TestExpiredTaggedNodeReauthRetags).
-// Symmetric with the same-key relogin path.
+// Symmetric with the same-key relogin path. The login with a tagged key turns
+// key expiry off, as on Tailscale SaaS, so the kept time no longer counts
+// until an admin turns it on again.
 func TestTaggedPAKReauthRetagPreservesFutureAdminExpiry(t *testing.T) {
 	s := newRetagTestState(t)
 
@@ -1432,10 +1610,11 @@ func TestTaggedPAKReauthRetagPreservesFutureAdminExpiry(t *testing.T) {
 	require.NoError(t, err)
 
 	// Admin sets a deliberate future expiry on the tagged node
-	// (`headscale nodes expire`), which SetNodeExpiry permits.
+	// (`headscale nodes expire`), which turns key expiry on.
 	future := time.Now().Add(30 * 24 * time.Hour)
-	_, _, err = s.SetNodeExpiry(first.ID(), &future)
+	expiring, _, err := s.ExpireNodeAt(first.ID(), future)
 	require.NoError(t, err)
+	require.True(t, expiring.IsExpiredAt(future.Add(time.Hour)), "the admin expiry counts before the relogin")
 
 	// Re-key with a different tagged key.
 	key2, err := s.CreatePreAuthKey(nil, false, false, nil, []string{"tag:tag2"})
@@ -1452,6 +1631,8 @@ func TestTaggedPAKReauthRetagPreservesFutureAdminExpiry(t *testing.T) {
 		"a deliberate future admin expiry must survive a different-key retag")
 	require.Equal(t, future.Unix(), second.AsStruct().Expiry.Unix(),
 		"the admin expiry value must be unchanged")
+	require.True(t, second.KeyExpiryDisabled(), "a login with a tagged key turns key expiry off")
+	require.False(t, second.IsExpiredAt(future.Add(time.Hour)), "the kept expiry does not count while key expiry is off")
 }
 
 // newRetagTestState builds a State with an empty policy (tagged-PAK tags need
@@ -1460,24 +1641,22 @@ func newRetagTestState(t *testing.T) *State {
 	t.Helper()
 
 	cfg := persistTestConfig(t.TempDir() + "/headscale.db")
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
 	return s
 }
 
-// TestPreAuthKeyReauthPersistsAuthKeyID pins the root cause behind the
-// ephemeral-flag revert bug found while auditing #3370: on re-registration
-// with a *different* key, HandleNodeFromPreAuthKey updates node.AuthKeyID in
-// the NodeStore (state.go, in the in-place closure) but AuthKeyID is excluded
-// from nodeUpdateColumns (added for #2862 to avoid persisting a *deleted* key's
-// stale reference on MapRequest). The exclusion is correct for MapRequest, but
-// on the re-registration path the presented key is freshly loaded and valid, so
-// the new auth_key_id must be persisted. Otherwise a control-plane restart
-// reloads the OLD key, and any key-scoped property (notably Ephemeral) silently
-// reverts — an ephemeral->non-ephemeral re-auth leaves a node that looks
-// persistent in memory but is ephemeral again after restart and can be GC'd.
+// TestPreAuthKeyReauthPersistsAuthKeyID pins a bug found while working on #3370:
+// on re-registration with a *different* key, HandleNodeFromPreAuthKey updates
+// node.AuthKeyID in the NodeStore (state.go, in the in-place closure) but
+// AuthKeyID is excluded from nodeUpdateColumns (added for #2862 to avoid
+// persisting a *deleted* key's stale reference on MapRequest). The exclusion is
+// correct for MapRequest, but on the re-registration path the presented key is
+// freshly loaded and valid, so the new auth_key_id must be persisted. Otherwise
+// a control-plane restart reloads the OLD key. The ephemeral flag is the node's
+// own and stays as the node was created, before and after the restart.
 //
 // Drives the real handler twice, then reopens the DB to prove the association
 // survives the reload.
@@ -1485,7 +1664,7 @@ func TestPreAuthKeyReauthPersistsAuthKeyID(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 
 	user := s.CreateUserForTest("rekey-user")
@@ -1525,27 +1704,24 @@ func TestPreAuthKeyReauthPersistsAuthKeyID(t *testing.T) {
 	require.NotNil(t, second.AuthKeyID().Get())
 	require.Equal(t, keyB.ID, second.AuthKeyID().Get(),
 		"NodeStore must reference the key just used to re-authenticate")
-	require.False(t, second.IsEphemeral(),
-		"re-auth with a non-ephemeral key must make the node non-ephemeral")
+	require.True(t, second.IsEphemeral(),
+		"re-auth with another key keeps the ephemeral flag the node was created with")
 
 	// Restart the control plane: reload state from the database only.
 	require.NoError(t, s.Close())
 
-	s2, err := NewState(cfg)
+	s2, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s2.Close() })
 
 	reloaded, ok := s2.GetNodeByID(nodeID)
 	require.True(t, ok, "node must reload from DB after restart")
 
-	// This is the assertion that fails today: auth_key_id was never persisted on
-	// re-registration, so the reload resurrects KEY A and the node is ephemeral
-	// again — at risk of GC on the next disconnect.
 	require.NotNil(t, reloaded.AuthKeyID().Get())
 	require.Equal(t, keyB.ID, reloaded.AuthKeyID().Get(),
 		"auth_key_id must persist across restart, not revert to the old key")
-	require.False(t, reloaded.IsEphemeral(),
-		"ephemerality must not silently revert after a control-plane restart")
+	require.True(t, reloaded.IsEphemeral(),
+		"the ephemeral flag must survive a control-plane restart")
 }
 
 // TestTaggedNodeCanHaveKeyExpiry matches Tailscale: a tagged node has key
@@ -1555,7 +1731,7 @@ func TestTaggedNodeCanHaveKeyExpiry(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -1589,7 +1765,7 @@ func TestTaggingPreservesNodeExpiry(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -1619,22 +1795,10 @@ func TestTaggingPreservesNodeExpiry(t *testing.T) {
 	require.Equal(t, expiry.Unix(), tagged.AsStruct().Expiry.Unix())
 }
 
-// oldPAKSkipExpr is the inline skip expression pakSkipsValidation replaced,
-// with the lookup's existsSameUser taken as true. It is the oracle for nodes
-// findExistingNodeForPAK can return, away from the expiry boundary.
-func oldPAKSkipExpr(n types.NodeView, pak *types.PreAuthKey, nodeKey key.NodePublic) bool {
-	isExistingNodeReregistering := n.Valid()
-	isNodeKeyRotation := n.Valid() && n.NodeKey() != nodeKey
-	isExpired := n.Valid() && !n.IsTagged() && n.IsExpired()
-	isOwnershipConversion := n.Valid() && pak.IsTagged() && !n.IsTagged()
-	isRetag := n.Valid() && pak.IsTagged() && n.IsTagged() &&
-		(!n.AuthKeyID().Valid() || n.AuthKeyID().Get() != pak.ID)
-
-	return isExistingNodeReregistering && !isNodeKeyRotation && !isExpired &&
-		!isOwnershipConversion && !isRetag
-}
-
-func TestPAKSkipsValidation(t *testing.T) {
+// TestPAKReregister pins the rule SaaS follows (servertest/testdata/steps/
+// reauth-wake*.hujson): under its own, unexpired node key a node only wakes,
+// whatever key it sends; only a new node key is judged.
+func TestPAKReregister(t *testing.T) {
 	now := time.Now()
 	past := now.Add(-time.Hour)
 	future := now.Add(time.Hour)
@@ -1644,72 +1808,58 @@ func TestPAKSkipsValidation(t *testing.T) {
 	nodeKey := key.NewNode().Public()
 	otherNodeKey := key.NewNode().Public()
 	ownerID, otherUserID := uint(1), uint(2)
-	keyID, otherKeyID := uint64(10), uint64(11)
 
-	userKey := &types.PreAuthKey{ID: keyID, User: &types.User{ID: ownerID}}
-	taggedKey := &types.PreAuthKey{ID: keyID, Tags: []string{"tag:a"}}
+	userNode := func(expiry *time.Time) *types.Node {
+		return &types.Node{ID: 1, NodeKey: nodeKey, UserID: &ownerID, User: &types.User{ID: ownerID}, Expiry: expiry}
+	}
+	taggedNode := func(expiry *time.Time) *types.Node {
+		return &types.Node{ID: 1, NodeKey: nodeKey, Tags: []string{"tag:a"}, Expiry: expiry}
+	}
 
-	userNode := func(uid uint, expiry *time.Time) *types.Node {
-		return &types.Node{
-			ID:      1,
-			NodeKey: nodeKey,
-			UserID:  &uid,
-			User:    &types.User{ID: uid},
-			Expiry:  expiry,
-		}
-	}
-	taggedNode := func(expiry *time.Time, authKeyID *uint64) *types.Node {
-		return &types.Node{
-			ID:        1,
-			NodeKey:   nodeKey,
-			Tags:      []string{"tag:a"},
-			Expiry:    expiry,
-			AuthKeyID: authKeyID,
-		}
-	}
+	ownKey := &types.PreAuthKey{ID: 10, User: &types.User{ID: ownerID}}
+	otherUserKey := &types.PreAuthKey{ID: 11, User: &types.User{ID: otherUserID}}
+	otherTagsKey := &types.PreAuthKey{ID: 12, Tags: []string{"tag:b"}}
+	spent := &types.PreAuthKey{ID: 13, Tags: []string{"tag:a"}, Used: true}
+	expired := &types.PreAuthKey{ID: 14, Tags: []string{"tag:a"}, Expiration: &past}
+	revoked := &types.PreAuthKey{ID: 15, Tags: []string{"tag:a"}, Revoked: &past}
 
 	tests := []struct {
-		name    string
-		node    *types.Node
-		pak     *types.PreAuthKey
-		nodeKey key.NodePublic
-		// lookup marks nodes findExistingNodeForPAK can return for pak, away
-		// from the expiry boundary, where the old expression is the oracle.
-		lookup bool
-		want   bool
+		name       string
+		node       *types.Node
+		pak        *types.PreAuthKey
+		nodeKey    key.NodePublic
+		wantReauth bool
+		wantErr    error
 	}{
-		{"plain restart", userNode(ownerID, &future), userKey, nodeKey, true, true},
-		{"rotation", userNode(ownerID, &future), userKey, otherNodeKey, true, false},
-		{"expired user node", userNode(ownerID, &past), userKey, nodeKey, true, false},
-		{"zero expiry", userNode(ownerID, &zero), userKey, nodeKey, true, true},
-		{"nil expiry", userNode(ownerID, nil), userKey, nodeKey, true, true},
-		{"expired tagged node, same key", taggedNode(&past, &keyID), taggedKey, nodeKey, true, true},
-		{"conversion", userNode(ownerID, &future), taggedKey, nodeKey, true, false},
-		{"retag, AuthKeyID nil", taggedNode(nil, nil), taggedKey, nodeKey, true, false},
-		{"retag, other AuthKeyID", taggedNode(nil, &otherKeyID), taggedKey, nodeKey, true, false},
-		{"retag, same AuthKeyID", taggedNode(nil, &keyID), taggedKey, nodeKey, true, true},
-		{"tagged key, rotation", taggedNode(nil, &keyID), taggedKey, otherNodeKey, true, false},
-		{"user key on a tagged node", taggedNode(nil, &otherKeyID), userKey, nodeKey, true, true},
-		{"user key on an expired tagged node", taggedNode(&past, nil), userKey, nodeKey, true, true},
-		{"user key on another user's node", userNode(otherUserID, &future), userKey, nodeKey, false, false},
-		{"user node expiry equals now", userNode(ownerID, &now), userKey, nodeKey, false, true},
-		{"user node expired one nanosecond before now", userNode(ownerID, &oneNanoAgo), userKey, nodeKey, false, false},
-		{"invalid view", nil, userKey, nodeKey, false, false},
+		{"wake, own key", userNode(&future), ownKey, nodeKey, false, nil},
+		{"wake, spent key", taggedNode(nil), spent, nodeKey, false, nil},
+		{"wake, expired key", taggedNode(nil), expired, nodeKey, false, nil},
+		{"wake, revoked key", taggedNode(nil), revoked, nodeKey, false, nil},
+		{"wake, other tags", taggedNode(nil), otherTagsKey, nodeKey, false, nil},
+		{"wake, tagged key on user node", userNode(nil), otherTagsKey, nodeKey, false, nil},
+		{"wake, other user's key", userNode(nil), otherUserKey, nodeKey, false, nil},
+		{"wake, zero expiry", userNode(&zero), spent, nodeKey, false, nil},
+		{"wake, future admin expiry", taggedNode(&future), spent, nodeKey, false, nil},
+		{"wake, expiry equals now", userNode(&now), spent, nodeKey, false, nil},
+		{"expired node", userNode(&past), ownKey, nodeKey, false, ErrNodeKeyExpired},
+		{"expired one nanosecond before now", taggedNode(&oneNanoAgo), otherTagsKey, nodeKey, false, ErrNodeKeyExpired},
+		{"login, own key", userNode(&future), ownKey, otherNodeKey, true, nil},
+		{"login, other tags", taggedNode(nil), otherTagsKey, otherNodeKey, true, nil},
+		{"login on expired node", taggedNode(&past), otherTagsKey, otherNodeKey, true, nil},
+		{"login, spent key", taggedNode(nil), spent, otherNodeKey, false, types.PAKError("authkey already used")},
+		{"login, expired key", taggedNode(nil), expired, otherNodeKey, false, types.PAKError("authkey expired")},
+		{"login, revoked key", taggedNode(nil), revoked, otherNodeKey, false, types.PAKError("authkey revoked")},
+		{
+			"login, other user's key", userNode(nil), otherUserKey, otherNodeKey, false,
+			types.PAKError("authkey cannot re-authenticate this node"),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var view types.NodeView
-			if tt.node != nil {
-				view = tt.node.View()
-			}
-
-			require.Equal(t, tt.want, pakSkipsValidation(view, tt.pak, tt.nodeKey, now))
-
-			if tt.lookup {
-				require.Equal(t, tt.want, oldPAKSkipExpr(view, tt.pak, tt.nodeKey),
-					"must match the expression it replaced")
-			}
+			reauth, err := pakReregister(tt.node.View(), tt.pak, tt.nodeKey, now)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, tt.wantReauth, reauth)
 		})
 	}
 }
@@ -1743,7 +1893,7 @@ func registerForPAKRereg(t *testing.T, s *State, k *types.PreAuthKeyNew) pakRere
 }
 
 // lookup runs the lookup half of a re-registration with keyStr, as
-// HandleNodeFromPreAuthKey does, and requires that it skips key validation.
+// HandleNodeFromPreAuthKey does, and requires that it only wakes the node.
 // The returned view and key row go stale once the caller writes concurrently.
 func (c pakReregCase) lookup(t *testing.T, keyStr string) (types.NodeView, *types.PreAuthKey) {
 	t.Helper()
@@ -1751,11 +1901,13 @@ func (c pakReregCase) lookup(t *testing.T, keyStr string) (types.NodeView, *type
 	pak, err := c.s.GetPreAuthKey(keyStr)
 	require.NoError(t, err)
 
-	view, ok, err := c.s.findExistingNodeForPAK(c.machineKey, pak)
+	view, ok, err := c.s.findExistingNodeForPAK(c.machineKey, pak, c.regReq.NodeKey)
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.True(t, pakSkipsValidation(view, pak, c.regReq.NodeKey, time.Now()),
-		"precondition: the lookup skips key validation")
+
+	reauth, err := pakReregister(view, pak, c.regReq.NodeKey, time.Now())
+	require.NoError(t, err)
+	require.False(t, reauth, "precondition: the lookup wakes the node")
 
 	return view, pak
 }
@@ -1767,7 +1919,7 @@ func (c pakReregCase) reregister(
 	regReq tailcfg.RegisterRequest,
 ) (types.NodeView, error) {
 	hi := regReq.Hostinfo.Clone()
-	node, _, err := c.s.reregisterNodeWithPAK(view, pak, regReq, c.machineKey, hi.Hostname, hi)
+	node, _, err := c.s.reregisterNodeWithPAK(view, pak, nil, regReq, c.machineKey, hi.Hostname, hi)
 
 	return node, err
 }
@@ -1823,8 +1975,28 @@ func waitParkedOnWriteQueue(t *testing.T, fn string) {
 		stacks := string(buf[:runtime.Stack(buf, true)])
 		for g := range strings.SplitSeq(stacks, "\n\n") {
 			if strings.Contains(g, "[select") &&
-				strings.Contains(g, "(*NodeStore).updateNodes(") &&
+				(strings.Contains(g, "(*NodeStore).updateNodes(") ||
+					strings.Contains(g, "(*NodeStore).writeIf(")) &&
 				strings.Contains(g, "."+fn+"(") {
+				return true
+			}
+		}
+
+		return false
+	}, 5*time.Second, time.Millisecond)
+}
+
+// waitParked waits until a goroutine running fn is blocked in state, as the
+// stack dump names it.
+func waitParked(t *testing.T, state, fn string) {
+	t.Helper()
+
+	buf := make([]byte, 1<<22)
+
+	require.Eventually(t, func() bool {
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		for g := range strings.SplitSeq(stacks, "\n\n") {
+			if strings.Contains(g, state) && strings.Contains(g, "."+fn+"(") {
 				return true
 			}
 		}
@@ -1855,7 +2027,7 @@ func TestPAKReregisterRevalidatesAtMutation(t *testing.T) {
 		nsBefore, dbBefore := c.fields(t)
 
 		_, err = c.reregister(view, pak, c.regReq)
-		require.ErrorIs(t, err, types.PAKError("authkey already used"))
+		require.ErrorIs(t, err, ErrNodeKeyExpired)
 
 		nsAfter, dbAfter := c.fields(t)
 		require.Equal(t, nsBefore, nsAfter, "NodeStore node must be untouched")
@@ -1883,13 +2055,14 @@ func TestPAKReregisterRevalidatesAtMutation(t *testing.T) {
 		_, _, err = s.SetNodeExpiry(c.node.ID(), &tA)
 		require.NoError(t, err)
 
-		got, err := c.reregister(view, pak, c.regReq)
-		require.NoError(t, err, "a valid key re-authorises whatever raced")
-		require.False(t, got.IsExpired())
+		nsBefore, dbBefore := c.fields(t)
 
-		ns, dbNode := c.fields(t)
-		require.Equal(t, c.regReq.Expiry.UnixNano(), ns.Expiry, "expiry is extended")
-		require.Equal(t, ns, dbNode, "database must equal the NodeStore")
+		_, err = c.reregister(view, pak, c.regReq)
+		require.ErrorIs(t, err, ErrNodeKeyExpired, "even a valid key needs a new node key")
+
+		nsAfter, dbAfter := c.fields(t)
+		require.Equal(t, nsBefore, nsAfter)
+		require.Equal(t, dbBefore, dbAfter)
 	})
 
 	t.Run("nodekey_changed_spent_key", func(t *testing.T) {
@@ -2028,9 +2201,9 @@ func TestPAKReregisterRevalidatesAtMutation(t *testing.T) {
 	})
 
 	// The node is expired after the lookup, then the key expires, then the
-	// writer runs. The decision must be taken at the writer's own clock: any
-	// validity or clock read taken before the NodeStore write lets the expired
-	// key revive the node.
+	// write runs a login under a new node key. The decision must be taken at
+	// the write's own clock: any validity or clock read taken before it
+	// lets the expired key revive the node.
 	t.Run("admin_expire_then_key_expires", func(t *testing.T) {
 		s := newRetagTestState(t)
 		user := s.CreateUserForTest("pakuser")
@@ -2048,6 +2221,7 @@ func TestPAKReregisterRevalidatesAtMutation(t *testing.T) {
 
 		regReq := c.regReq
 		regReq.Auth = &tailcfg.RegisterResponseAuth{AuthKey: k.Key}
+		regReq.NodeKey = key.NewNode().Public()
 
 		view, pak := c.lookup(t, k.Key)
 		require.NoError(t, pak.ValidAt(time.Now()))
@@ -2056,26 +2230,14 @@ func TestPAKReregisterRevalidatesAtMutation(t *testing.T) {
 		_, _, err = s.SetNodeExpiry(c.node.ID(), &tA)
 		require.NoError(t, err)
 
-		// Stall the writer so the re-registration's write is applied later.
-		entered, release := make(chan struct{}), make(chan struct{})
+		// Stall the write so the re-registration decides later.
+		s.persistMu.Lock()
 
-		releaseOnce := sync.OnceFunc(func() { close(release) })
+		releaseOnce := sync.OnceFunc(s.persistMu.Unlock)
 		defer releaseOnce()
 
-		stalled := make(chan struct{})
-
-		go func() {
-			defer close(stalled)
-
-			s.nodeStore.UpdateNode(c.node.ID(), func(*types.Node) {
-				close(entered)
-				<-release
-			})
-		}()
-
-		<-entered
 		require.Greater(t, time.Until(expiration), time.Second,
-			"setup must stall the writer well before the key expires")
+			"setup must stall the write well before the key expires")
 
 		type result struct {
 			node types.NodeView
@@ -2089,16 +2251,15 @@ func TestPAKReregisterRevalidatesAtMutation(t *testing.T) {
 			done <- result{n, err}
 		}()
 
-		waitParkedOnWriteQueue(t, "reregisterNodeWithPAK")
+		waitParked(t, "[sync.Mutex.Lock", "persistThenPublish")
 		require.True(t, time.Now().Before(expiration),
-			"the re-registration must reach its NodeStore write before the key expires")
+			"the re-registration must reach its write before the key expires")
 
-		// Only now let the key expire, then let the writer run.
+		// Only now let the key expire, then let the write run.
 		require.Eventually(t, func() bool {
 			return pak.ValidAt(time.Now()) != nil
 		}, time.Until(expiration)+time.Second, time.Millisecond)
 		releaseOnce()
-		<-stalled
 
 		res := <-done
 		require.ErrorIs(t, res.err, types.PAKError("authkey expired"))
@@ -2114,9 +2275,8 @@ func TestPAKReregisterRevalidatesAtMutation(t *testing.T) {
 }
 
 // TestPAKReregisterRollbackKeepsPriorWrite: when the database rejects a
-// re-registration, the NodeStore rollback must restore the node the writer
-// replaced, not the lookup's older view, so an admin expiry landed in between
-// survives.
+// re-registration, the node stays as the NodeStore holds it, not as the
+// lookup's older view, so an admin expiry landed in between survives.
 func TestPAKReregisterRollbackKeepsPriorWrite(t *testing.T) {
 	s := newRetagTestState(t)
 	user := s.CreateUserForTest("pakuser")
@@ -2131,11 +2291,12 @@ func TestPAKReregisterRollbackKeepsPriorWrite(t *testing.T) {
 
 	regReq := c.regReq
 	regReq.Auth = &tailcfg.RegisterResponseAuth{AuthKey: k.Key}
+	regReq.NodeKey = key.NewNode().Public()
 
 	view, pak := c.lookup(t, k.Key)
 	require.False(t, pak.Used, "precondition: the lookup read a fresh single-use key")
 
-	tA := time.Now()
+	tA := time.Now().Add(time.Hour)
 	_, _, err = s.SetNodeExpiry(c.node.ID(), &tA)
 	require.NoError(t, err)
 
@@ -2153,12 +2314,68 @@ func TestPAKReregisterRollbackKeepsPriorWrite(t *testing.T) {
 	require.Equal(t, tA.UnixNano(), ns.Expiry, "rollback must keep the admin expiry")
 	require.Equal(t, &k0.ID, ns.AuthKeyID)
 	require.Equal(t, "h0", ns.Hostname)
+	require.Equal(t, c.regReq.NodeKey, ns.NodeKey)
+}
+
+// TestPAKClaimOfTaggedNodeClearsEphemeral: a user's key taking an
+// admin-tagged node back makes it a permanent device, as an untagging login
+// does. A claim the database rejects leaves the flag as it was.
+func TestPAKClaimOfTaggedNodeClearsEphemeral(t *testing.T) {
+	s := newRetagTestState(t)
+	user := s.CreateUserForTest("claim-user")
+
+	k0, err := s.CreatePreAuthKey(user.TypedID(), true, true, nil, nil)
+	require.NoError(t, err)
+
+	c := registerForPAKRereg(t, s, k0)
+	_, err = s.SetPolicy([]byte(`{"tagOwners":{"tag:prod":["claim-user@"]}}`))
+	require.NoError(t, err)
+	_, _, err = s.SetNodeTags(c.node.ID(), []string{"tag:prod"})
+	require.NoError(t, err)
+
+	k, err := s.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+
+	regReq := c.regReq
+	regReq.Auth = &tailcfg.RegisterResponseAuth{AuthKey: k.Key}
+	regReq.NodeKey = key.NewNode().Public()
+
+	view, pak := c.lookup(t, k.Key)
+
+	// Another registration consumes the key after the lookup read its row, so
+	// the transaction's compare-and-set fails.
+	err = s.db.Write(func(tx *gorm.DB) error {
+		return db.UsePreAuthKey(tx, &types.PreAuthKey{ID: pak.ID})
+	})
+	require.NoError(t, err)
+
+	_, err = c.reregister(view, pak, regReq)
+	require.ErrorIs(t, err, types.PAKError("authkey already used"))
+
+	node, ok := s.GetNodeByID(c.node.ID())
+	require.True(t, ok)
+	require.True(t, node.IsTagged(), "rollback keeps the node tagged")
+	require.True(t, node.IsEphemeral(), "rollback keeps the flag")
+
+	k2, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+
+	regReq.Auth = &tailcfg.RegisterResponseAuth{AuthKey: k2.Key}
+	_, _, err = s.HandleNodeFromPreAuthKey(regReq, c.machineKey)
+	require.NoError(t, err)
+
+	node, ok = s.GetNodeByID(c.node.ID())
+	require.True(t, ok)
+	require.False(t, node.IsTagged())
+	require.False(t, node.IsEphemeral())
+
+	row, err := s.db.GetNodeByID(c.node.ID())
+	require.NoError(t, err)
+	require.False(t, row.Ephemeral)
 }
 
 // TestPAKReregisterConcurrentAdminExpire races a same-key restart with a spent
 // key against an admin expiry. Either serial order leaves the node expired.
-// Only the NodeStore is checked: the order of the two database writes is not
-// serialised with it.
 func TestPAKReregisterConcurrentAdminExpire(t *testing.T) {
 	s := newRetagTestState(t)
 	user := s.CreateUserForTest("pakuser")
@@ -2199,5 +2416,1146 @@ func TestPAKReregisterConcurrentAdminExpire(t *testing.T) {
 		n, ok := s.GetNodeByID(c.node.ID())
 		require.True(t, ok)
 		require.True(t, n.IsExpired(), "iteration %d: the spent key revived an expired node", i)
+
+		stored, err := s.db.GetNodeByID(c.node.ID())
+		require.NoError(t, err)
+		require.True(
+			t,
+			stored.IsExpired(),
+			"iteration %d: the row lost the admin expiry",
+			i,
+		)
+		require.True(t, n.Expiry().Get().Equal(*stored.Expiry))
+	}
+}
+
+func TestPreAuthKeyRegistrationOwnsHostinfo(t *testing.T) {
+	for _, name := range []string{"new", "reregister", "preserve NetInfo"} {
+		t.Run(name, func(t *testing.T) {
+			s := newRetagTestState(t)
+			user := s.CreateUserForTest("hostinfo-user")
+			pak, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+			require.NoError(t, err)
+
+			machineKey := key.NewMachine().Public()
+
+			regReq := tailcfg.RegisterRequest{
+				Auth:    &tailcfg.RegisterResponseAuth{AuthKey: pak.Key},
+				NodeKey: key.NewNode().Public(),
+				Hostinfo: &tailcfg.Hostinfo{
+					Hostname: "original",
+					Services: []tailcfg.Service{{Proto: "tcp", Port: 80}},
+					NetInfo:  &tailcfg.NetInfo{PreferredDERP: 1},
+				},
+			}
+			if name != "new" {
+				_, _, err = s.HandleNodeFromPreAuthKey(regReq, machineKey)
+				require.NoError(t, err)
+			}
+
+			if name == "preserve NetInfo" {
+				regReq.Hostinfo.NetInfo = nil
+			}
+
+			original := regReq.Hostinfo.Clone()
+			node, _, err := s.HandleNodeFromPreAuthKey(regReq, machineKey)
+			require.NoError(t, err)
+			require.Equal(t, original, regReq.Hostinfo, "registration must not modify its request")
+
+			regReq.Hostinfo.Hostname = "changed"
+
+			regReq.Hostinfo.Services[0].Port = 443
+			if regReq.Hostinfo.NetInfo != nil {
+				regReq.Hostinfo.NetInfo.PreferredDERP = 2
+			}
+
+			stored, ok := s.GetNodeByID(node.ID())
+			require.True(t, ok)
+			require.Equal(t, "original", stored.Hostinfo().Hostname())
+			require.Equal(t, uint16(80), stored.Hostinfo().Services().At(0).Port)
+			require.Equal(t, tailcfg.DERPRegionID(1), stored.Hostinfo().NetInfo().PreferredDERP())
+		})
+	}
+}
+
+// beforeNodeTransaction runs once before opening the database transaction so
+// another writer can publish its NodeStore update without sharing a SQL lock.
+type beforeNodeTransaction struct {
+	gorm.ConnPool
+
+	fired  atomic.Bool
+	before func()
+}
+
+func (p *beforeNodeTransaction) BeginTx(
+	ctx context.Context,
+	opts *sql.TxOptions,
+) (gorm.ConnPool, error) {
+	if p.fired.CompareAndSwap(false, true) {
+		p.before()
+	}
+
+	beginner, ok := p.ConnPool.(gorm.TxBeginner)
+	if !ok {
+		return nil, gorm.ErrInvalidTransaction
+	}
+
+	return beginner.BeginTx(ctx, opts)
+}
+
+// inCommitLogin runs before once, at the first transaction a login's
+// commitLogin begins: after the login read the node, before its row commits.
+type inCommitLogin struct {
+	gorm.ConnPool
+
+	fired  atomic.Bool
+	before func()
+}
+
+func (p *inCommitLogin) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	buf := make([]byte, 1<<16)
+	if strings.Contains(string(buf[:runtime.Stack(buf, false)]), ".commitLogin(") && p.fired.CompareAndSwap(false, true) {
+		p.before()
+	}
+
+	beginner, ok := p.ConnPool.(gorm.TxBeginner)
+	if !ok {
+		return nil, gorm.ErrInvalidTransaction
+	}
+
+	return beginner.BeginTx(ctx, opts)
+}
+
+func TestReauthPersistenceKeepsConcurrentExpiry(t *testing.T) {
+	for _, interactive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interactive=%t", interactive), func(t *testing.T) {
+			dbPath, s, _ := persistTestSetup(t)
+			t.Cleanup(func() { _ = s.Close() })
+
+			user := s.CreateUserForTest("reauth-persist-user")
+			k, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+			require.NoError(t, err)
+			c := registerForPAKRereg(t, s, k)
+			expiry := time.Now().Add(-time.Minute)
+			expireDone := make(chan struct{})
+
+			var expireErr error
+
+			pool := s.db.DB.ConnPool
+			barrier := &beforeNodeTransaction{ConnPool: pool, before: func() {
+				go func() {
+					defer close(expireDone)
+
+					_, _, expireErr = s.SetNodeExpiry(c.node.ID(), &expiry)
+				}()
+				// Expiry either finishes, or waits for the registration's persist lock.
+				// In both cases its NodeStore update must precede the registration's SQL.
+				buf := make([]byte, 1<<20)
+
+				require.Eventually(t, func() bool {
+					select {
+					case <-expireDone:
+						return true
+					default:
+					}
+
+					stacks := string(buf[:runtime.Stack(buf, true)])
+					for g := range strings.SplitSeq(stacks, "\n\n") {
+						if strings.Contains(g, ".SetNodeExpiry(") &&
+							strings.Contains(g, ".persistNodeWith(") {
+							return true
+						}
+					}
+
+					return false
+				}, 5*time.Second, time.Millisecond)
+			}}
+			s.db.DB.ConnPool = barrier
+			s.db.DB.Statement.ConnPool = barrier
+
+			restore := func() {
+				s.db.DB.ConnPool = pool
+				s.db.DB.Statement.ConnPool = pool
+			}
+			defer restore()
+
+			if interactive {
+				authID := types.MustAuthID()
+				require.NoError(t, s.SetAuthCacheEntry(
+					authID,
+					types.NewRegisterAuthRequest(&types.RegistrationData{
+						MachineKey: c.machineKey,
+						NodeKey:    c.regReq.NodeKey,
+						Hostname:   "h1",
+						Hostinfo:   c.regReq.Hostinfo,
+						Expiry:     &c.regReq.Expiry,
+					}),
+				))
+				_, _, err = s.HandleNodeFromAuthPath(
+					authID,
+					types.UserID(user.ID),
+					nil,
+					util.RegisterMethodOIDC,
+				)
+			} else {
+				_, _, err = s.HandleNodeFromPreAuthKey(c.regReq, c.machineKey)
+			}
+
+			require.NoError(t, err)
+			<-expireDone
+			require.NoError(t, expireErr)
+			restore()
+
+			ns, row := c.fields(t)
+			require.Equal(t, expiry.UnixNano(), ns.Expiry)
+			assert.Equal(
+				t,
+				ns.Expiry,
+				row.Expiry,
+				"the row must retain the concurrent admin expiry",
+			)
+			require.NoError(t, s.Close())
+			reopened := persistTestReopen(t, dbPath)
+			reloaded, ok := reopened.GetNodeByID(c.node.ID())
+			require.True(t, ok)
+			assert.True(t, reloaded.IsExpired(), "a restart must keep the node expired")
+		})
+	}
+}
+
+func TestPersistNodeIncludesCurrentExpiry(t *testing.T) {
+	_, s, nodeID := persistTestSetup(t)
+	t.Cleanup(func() { _ = s.Close() })
+
+	stale, ok := s.GetNodeByID(nodeID)
+	require.True(t, ok)
+
+	expiry := time.Now().Add(-time.Minute)
+	_, ok = s.nodeStore.UpdateNode(nodeID, func(n *types.Node) { n.Expiry = &expiry })
+	require.True(t, ok)
+
+	_, err := s.persistNode(stale)
+	require.NoError(t, err)
+	stored, err := s.db.GetNodeByID(nodeID)
+	require.NoError(t, err)
+	require.NotNil(t, stored.Expiry)
+	require.True(t, expiry.Equal(*stored.Expiry))
+}
+
+// TestPAKReregisterRollbackKeepsConcurrentWrites: writes that land while a
+// login's claim runs survive its refusal, and nothing of the login is seen.
+func TestPAKReregisterRollbackKeepsConcurrentWrites(t *testing.T) {
+	for _, update := range []string{"none", "admin", "map"} {
+		t.Run(update, func(t *testing.T) {
+			dbPath, s, _ := persistTestSetup(t)
+			t.Cleanup(func() { _ = s.Close() })
+
+			user := s.CreateUserForTest("rollback-user")
+			_, err := s.SetPolicy([]byte(`{"tagOwners":{
+    "tag:prod":["rollback-user@"],"tag:quarantine":["rollback-user@"]}}`))
+			require.NoError(t, err)
+			originalKey, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+			require.NoError(t, err)
+			a := registerForPAKRereg(t, s, originalKey)
+			b := registerForPAKRereg(t, s, originalKey)
+			sharedKey, err := s.CreatePreAuthKey(nil, false, false, nil, []string{"tag:prod"})
+			require.NoError(t, err)
+			pakA, err := s.GetPreAuthKeyByID(sharedKey.ID)
+			require.NoError(t, err)
+			pakB, err := s.GetPreAuthKeyByID(sharedKey.ID)
+			require.NoError(t, err)
+			require.False(t, pakA.Used)
+			require.False(t, pakB.Used)
+
+			// A login: only a new node key spends a key.
+			reqA := a.regReq
+			reqA.Auth = &tailcfg.RegisterResponseAuth{AuthKey: sharedKey.Key}
+			reqA.NodeKey = key.NewNode().Public()
+			_, err = a.reregister(a.node, pakA, reqA)
+			require.NoError(t, err)
+
+			reqB := b.regReq
+			reqB.Auth = &tailcfg.RegisterResponseAuth{AuthKey: sharedKey.Key}
+			reqB.NodeKey = key.NewNode().Public()
+			want := pakFieldsOf(b.node.AsStruct())
+			expiry := time.Now().Add(-time.Minute)
+			endpoint := netip.MustParseAddrPort("192.0.2.1:1234")
+
+			var pending []<-chan error
+
+			pool := s.db.DB.ConnPool
+			barrier := &beforeNodeTransaction{ConnPool: pool, before: func() {
+				current, ok := s.GetNodeByID(b.node.ID())
+				require.True(t, ok)
+				require.Equal(t, want, pakFieldsOf(current.AsStruct()), "the login is not published before its claim")
+
+				switch update {
+				case "admin":
+					tagsDone := make(chan error, 1)
+					pending = append(pending, tagsDone)
+
+					go func() {
+						_, _, err := s.SetNodeTags(b.node.ID(), []string{"tag:quarantine"})
+						tagsDone <- err
+					}()
+
+					require.Eventually(t, func() bool {
+						n, ok := s.GetNodeByID(b.node.ID())
+						return ok && slices.Equal(n.Tags().AsSlice(), []string{"tag:quarantine"})
+					}, 5*time.Second, time.Millisecond)
+
+					expiryDone := make(chan error, 1)
+					pending = append(pending, expiryDone)
+
+					go func() {
+						_, _, err := s.ExpireNodeAt(b.node.ID(), expiry)
+						expiryDone <- err
+					}()
+
+					require.Eventually(t, func() bool {
+						n, ok := s.GetNodeByID(b.node.ID())
+						return ok && n.IsExpired()
+					}, 5*time.Second, time.Millisecond)
+
+					want.Tags = []string{"tag:quarantine"}
+					want.UserID = nil
+					want.Expiry = expiry.UnixNano()
+				case "map":
+					mapDone := make(chan error, 1)
+					pending = append(pending, mapDone)
+
+					go func() {
+						_, err := s.UpdateNodeFromMapRequest(b.node.ID(), tailcfg.MapRequest{
+							NodeKey:   b.regReq.NodeKey,
+							Endpoints: []netip.AddrPort{endpoint},
+							Hostinfo: &tailcfg.Hostinfo{
+								Hostname: "current-host",
+								NetInfo:  &tailcfg.NetInfo{PreferredDERP: 7},
+							},
+						})
+						mapDone <- err
+					}()
+
+					require.Eventually(t, func() bool {
+						n, ok := s.GetNodeByID(b.node.ID())
+						return ok && n.Hostname() == "current-host"
+					}, 5*time.Second, time.Millisecond)
+
+					want.Hostname = "current-host"
+				}
+			}}
+			s.db.DB.ConnPool = barrier
+			s.db.DB.Statement.ConnPool = barrier
+
+			restore := func() {
+				s.db.DB.ConnPool = pool
+				s.db.DB.Statement.ConnPool = pool
+			}
+			defer restore()
+
+			_, err = b.reregister(b.node, pakB, reqB)
+			require.ErrorIs(t, err, types.PAKError("authkey already used"))
+
+			for _, done := range pending {
+				require.NoError(t, <-done)
+			}
+
+			restore()
+
+			ns, row := b.fields(t)
+			assert.Equal(t, want, ns, "newer writes survive")
+			assert.Equal(t, want, row, "the row holds them")
+
+			if update == "map" {
+				current, ok := s.GetNodeByID(b.node.ID())
+				require.True(t, ok)
+				require.True(t, current.Hostinfo().NetInfo().Valid())
+				assert.Equal(t, tailcfg.DERPRegionID(7), current.Hostinfo().NetInfo().PreferredDERP())
+				assert.Equal(t, []netip.AddrPort{endpoint}, current.Endpoints().AsSlice())
+
+				stored, err := s.db.GetNodeByID(b.node.ID())
+				require.NoError(t, err)
+				assert.Equal(t, "current-host", stored.Hostinfo.Hostname)
+				assert.Equal(t, tailcfg.DERPRegionID(7), stored.Hostinfo.NetInfo.PreferredDERP)
+				assert.Equal(t, []netip.AddrPort{endpoint}, stored.Endpoints.List())
+			}
+
+			require.NoError(t, s.Close())
+			reopened := persistTestReopen(t, dbPath)
+			reloaded, ok := reopened.GetNodeByID(b.node.ID())
+			require.True(t, ok)
+			assert.Equal(t, want, pakFieldsOf(reloaded.AsStruct()), "a restart loads them")
+		})
+	}
+}
+
+func TestSingleUseKeyPublishesOnlyOneRegistration(t *testing.T) {
+	s := newRetagTestState(t)
+	user := s.CreateUserForTest("single-use-user")
+	original, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+
+	const contenders = 4
+
+	nodes := make([]pakReregCase, 0, contenders)
+	for range contenders {
+		nodes = append(nodes, registerForPAKRereg(t, s, original))
+	}
+
+	shared, err := s.CreatePreAuthKey(nil, false, false, nil, []string{"tag:prod"})
+	require.NoError(t, err)
+
+	s.persistMu.Lock()
+	unblock := sync.OnceFunc(s.persistMu.Unlock)
+
+	var wg sync.WaitGroup
+
+	defer func() { unblock(); wg.Wait() }()
+
+	results := make(chan error, contenders)
+	start := make(chan struct{})
+
+	for _, c := range nodes {
+		// Logins: only a new node key spends the key.
+		req := c.regReq
+		req.Auth = &tailcfg.RegisterResponseAuth{AuthKey: shared.Key}
+		req.NodeKey = key.NewNode().Public()
+
+		wg.Go(func() {
+			<-start
+
+			_, _, err := s.HandleNodeFromPreAuthKey(req, c.machineKey)
+			results <- err
+		})
+	}
+
+	close(start)
+
+	maxTagged := 0
+	sample := func() {
+		tagged := 0
+
+		for _, n := range s.ListNodes().All() {
+			if slices.Contains(n.Tags().AsSlice(), "tag:prod") {
+				tagged++
+			}
+		}
+
+		maxTagged = max(maxTagged, tagged)
+	}
+	// Hold persistence until every contender has either published its write
+	// or queued behind the key's first use, making transient grants observable.
+	buf := make([]byte, 1<<20)
+
+	require.Eventually(t, func() bool {
+		sample()
+
+		waiting := 0
+
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		for g := range strings.SplitSeq(stacks, "\n\n") {
+			if strings.Contains(g, ".HandleNodeFromPreAuthKey(") &&
+				strings.Contains(g, "sync.(*Mutex).Lock(") {
+				waiting++
+			}
+		}
+
+		return waiting == contenders
+	}, 5*time.Second, time.Millisecond)
+	sample()
+
+	mapResults := make(chan error, contenders)
+	endpoint := netip.MustParseAddrPort("192.0.2.1:1234")
+
+	for _, c := range nodes {
+		wg.Go(func() {
+			// The winner polls under its new node key.
+			cur, ok := s.GetNodeByID(c.node.ID())
+			if !assert.True(t, ok, "node %d gone", c.node.ID()) {
+				mapResults <- nil
+
+				return
+			}
+
+			_, err := s.UpdateNodeFromMapRequest(c.node.ID(), tailcfg.MapRequest{
+				NodeKey:   cur.NodeKey(),
+				Endpoints: []netip.AddrPort{endpoint},
+			})
+			mapResults <- err
+		})
+	}
+
+	require.Eventually(t, func() bool {
+		sample()
+
+		for _, c := range nodes {
+			n, ok := s.GetNodeByID(c.node.ID())
+			if !ok || n.Endpoints().Len() != 1 {
+				return false
+			}
+		}
+
+		return true
+	}, 5*time.Second, time.Millisecond)
+	unblock()
+
+	done := make(chan struct{})
+
+	go func() { wg.Wait(); close(done) }()
+
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+
+	for running := true; running; {
+		select {
+		case <-ticker.C:
+			sample()
+		case <-done:
+			sample()
+
+			running = false
+		}
+	}
+
+	accepted := 0
+	taggedRows := 0
+
+	for _, c := range nodes {
+		err := <-results
+		if err == nil {
+			accepted++
+		} else {
+			require.ErrorIs(t, err, types.PAKError("authkey already used"))
+		}
+
+		require.NoError(t, <-mapResults)
+
+		stored, err := s.db.GetNodeByID(c.node.ID())
+		require.NoError(t, err)
+
+		if stored.IsTagged() {
+			taggedRows++
+		}
+	}
+
+	assert.Equal(t, 1, accepted)
+	assert.LessOrEqual(t, maxTagged, 1, "only the accepted registration may publish tags")
+	assert.Equal(t, 1, taggedRows)
+	assert.Equal(t, contenders, s.ListNodes().Len())
+	storedKey, err := s.GetPreAuthKeyByID(shared.ID)
+	require.NoError(t, err)
+	assert.True(t, storedKey.Used)
+}
+
+func TestPAKWakeupKeepsEphemeralKey(t *testing.T) {
+	s := newRetagTestState(t)
+	original, err := s.CreatePreAuthKey(nil, false, true, nil, []string{"tag:prod"})
+	require.NoError(t, err)
+	c := registerForPAKRereg(t, s, original)
+	_, err = s.UpdateNodeFromMapRequest(c.node.ID(), tailcfg.MapRequest{
+		NodeKey:  c.regReq.NodeKey,
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "h0", NetInfo: &tailcfg.NetInfo{PreferredDERP: 8}},
+	})
+	require.NoError(t, err)
+
+	user := s.CreateUserForTest("wake-guest")
+	spent, err := s.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+	registerForPAKRereg(t, s, spent)
+	before, ok := s.GetNodeByID(c.node.ID())
+	require.True(t, ok)
+
+	req := c.regReq
+	req.Auth = &tailcfg.RegisterResponseAuth{AuthKey: spent.Key}
+	req.Hostinfo = &tailcfg.Hostinfo{Hostname: "h1", OS: "linux"}
+	_, _, err = s.HandleNodeFromPreAuthKey(req, c.machineKey)
+	require.NoError(t, err)
+
+	current, ok := s.GetNodeByID(c.node.ID())
+	require.True(t, ok)
+	assert.Equal(t, original.ID, current.AuthKeyID().Get())
+	assert.True(t, current.IsEphemeral())
+	assert.Equal(t, before.Tags().AsSlice(), current.Tags().AsSlice())
+	assert.Equal(t, "h1", current.Hostname())
+	assert.Equal(t, "linux", current.Hostinfo().OS())
+	assert.Equal(t, tailcfg.DERPRegionID(8), current.Hostinfo().NetInfo().PreferredDERP())
+	assert.True(t, current.LastSeen().Get().After(before.LastSeen().Get()))
+
+	stored, err := s.db.GetNodeByID(c.node.ID())
+	require.NoError(t, err)
+	require.NotNil(t, stored.AuthKeyID)
+	assert.Equal(t, original.ID, *stored.AuthKeyID)
+	assert.True(t, stored.IsEphemeral())
+	assert.Equal(t, "h1", stored.Hostname)
+	assert.Equal(t, "linux", stored.Hostinfo.OS)
+	assert.Equal(t, tailcfg.DERPRegionID(8), stored.Hostinfo.NetInfo.PreferredDERP)
+}
+
+func TestPAKWakeupKeepsScheduledExpiry(t *testing.T) {
+	for _, defaultExpiry := range []time.Duration{0, 24 * time.Hour} {
+		for _, requestExpiry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("default=%s/request=%t", defaultExpiry, requestExpiry), func(t *testing.T) {
+				s := newRetagTestState(t)
+				s.cfg.Node.Expiry = defaultExpiry
+				user := s.CreateUserForTest("wake-user")
+				pak, err := s.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
+				require.NoError(t, err)
+				c := registerForPAKRereg(t, s, pak)
+				scheduled := time.Now().Add(2 * time.Hour)
+				_, _, err = s.SetNodeExpiry(c.node.ID(), &scheduled)
+				require.NoError(t, err)
+
+				req := c.regReq
+
+				req.Expiry = time.Time{}
+				if requestExpiry {
+					req.Expiry = time.Now().AddDate(100, 0, 0)
+				}
+
+				_, _, err = s.HandleNodeFromPreAuthKey(req, c.machineKey)
+				require.NoError(t, err)
+				ns, row := c.fields(t)
+				assert.Equal(t, scheduled.UnixNano(), ns.Expiry)
+				assert.Equal(t, scheduled.UnixNano(), row.Expiry)
+			})
+		}
+	}
+}
+
+func TestPAKWakeupKeepsOIDCRegistration(t *testing.T) {
+	s := newRetagTestState(t)
+	user := s.CreateUserForTest("wake-oidc-user")
+	pak, err := s.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+	registerForPAKRereg(t, s, pak)
+
+	machineKey := key.NewMachine().Public()
+	nodeKey := key.NewNode().Public()
+	authID := types.MustAuthID()
+	require.NoError(t, s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(&types.RegistrationData{
+		MachineKey: machineKey,
+		NodeKey:    nodeKey,
+		Hostname:   "oidc-node",
+		Hostinfo:   &tailcfg.Hostinfo{Hostname: "oidc-node"},
+	})))
+	node, _, err := s.HandleNodeFromAuthPath(authID, types.UserID(user.ID), nil, util.RegisterMethodOIDC)
+	require.NoError(t, err)
+	require.Equal(t, util.RegisterMethodOIDC, node.RegisterMethod())
+	require.False(t, node.AuthKeyID().Valid())
+
+	_, _, err = s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+		Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pak.Key},
+		NodeKey:  nodeKey,
+		Hostinfo: &tailcfg.Hostinfo{Hostname: "oidc-node"},
+	}, machineKey)
+	require.NoError(t, err)
+
+	current, ok := s.GetNodeByID(node.ID())
+	require.True(t, ok)
+	assert.Equal(t, util.RegisterMethodOIDC, current.RegisterMethod())
+	assert.False(t, current.AuthKeyID().Valid())
+
+	stored, err := s.db.GetNodeByID(node.ID())
+	require.NoError(t, err)
+	assert.Equal(t, util.RegisterMethodOIDC, stored.RegisterMethod)
+	assert.Nil(t, stored.AuthKeyID)
+}
+
+// TestPAKSameNodeKeyLoginKeepsExpiry: a valid key renews a live node's expiry
+// only with a new node key.
+func TestPAKSameNodeKeyLoginKeepsExpiry(t *testing.T) {
+	s := newRetagTestState(t)
+	user := s.CreateUserForTest("same-key-user")
+	pak, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+
+	c := registerForPAKRereg(t, s, pak)
+	scheduled := time.Now().Add(2 * time.Hour)
+	_, _, err = s.SetNodeExpiry(c.node.ID(), &scheduled)
+	require.NoError(t, err)
+
+	req := c.regReq
+	req.Expiry = time.Now().AddDate(1, 0, 0)
+
+	_, _, err = s.HandleNodeFromPreAuthKey(req, c.machineKey)
+	require.NoError(t, err)
+
+	ns, row := c.fields(t)
+	assert.Equal(t, scheduled.UnixNano(), ns.Expiry, "same node key")
+	assert.Equal(t, scheduled.UnixNano(), row.Expiry, "same node key")
+
+	req.NodeKey = key.NewNode().Public()
+	_, _, err = s.HandleNodeFromPreAuthKey(req, c.machineKey)
+	require.NoError(t, err)
+
+	ns, row = c.fields(t)
+	assert.Equal(t, req.Expiry.UnixNano(), ns.Expiry, "new node key")
+	assert.Equal(t, req.Expiry.UnixNano(), row.Expiry, "new node key")
+}
+
+// TestPAKWakeAcceptsRequestedTags: a wake-up writes no tags, so tags it
+// requests beyond the key's are not refused; a key that re-authenticates the
+// node still is.
+func TestPAKWakeAcceptsRequestedTags(t *testing.T) {
+	s := newRetagTestState(t)
+	user := s.CreateUserForTest("wake-tags-user")
+	spent, err := s.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
+	require.NoError(t, err)
+
+	_, err = s.SetPolicy([]byte(`{"tagOwners": {"tag:prod": ["wake-tags-user@"]}}`))
+	require.NoError(t, err)
+
+	c := registerForPAKRereg(t, s, spent)
+	_, _, err = s.SetNodeTags(c.node.ID(), []string{"tag:prod"})
+	require.NoError(t, err)
+
+	req := c.regReq
+	req.Hostinfo = &tailcfg.Hostinfo{Hostname: "h1", RequestTags: []string{"tag:prod"}}
+
+	_, _, err = s.HandleNodeFromPreAuthKey(req, c.machineKey)
+	require.NoError(t, err)
+
+	ns, row := c.fields(t)
+	assert.Equal(t, []string{"tag:prod"}, ns.Tags)
+	assert.Equal(t, []string{"tag:prod"}, row.Tags)
+	assert.Equal(t, "h1", ns.Hostname)
+
+	req.NodeKey = key.NewNode().Public()
+	req.Hostinfo = &tailcfg.Hostinfo{Hostname: "h1", RequestTags: []string{"tag:other"}}
+	_, _, err = s.HandleNodeFromPreAuthKey(req, c.machineKey)
+	require.ErrorIs(t, err, ErrRequestedTagsInvalidOrNotPermitted)
+}
+
+// TestPAKLoginAppliesOwnedRequestTags: a key login gets the tags it requests
+// when a user's key's user owns each directly, or a tagged key's tags own it
+// one hop away; the requested tags replace the key's. Anything else is
+// refused.
+func TestPAKLoginAppliesOwnedRequestTags(t *testing.T) {
+	s := newRetagTestState(t)
+	user, _, err := s.CreateUser(types.User{Name: "tag-req-user"})
+	require.NoError(t, err)
+
+	_, err = s.SetPolicy([]byte(`{"tagOwners": {
+		"tag:base": ["tag-req-user@"],
+		"tag:mid":  ["tag:base"],
+		"tag:top":  ["tag:mid"]
+	}}`))
+	require.NoError(t, err)
+
+	userKey, err := s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+	baseKey, err := s.CreatePreAuthKey(nil, true, false, nil, []string{"tag:base"})
+	require.NoError(t, err)
+
+	join := func(k *types.PreAuthKeyNew, tags ...string) (types.NodeView, error) {
+		node, _, err := s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+			Auth:     &tailcfg.RegisterResponseAuth{AuthKey: k.Key},
+			NodeKey:  key.NewNode().Public(),
+			Hostinfo: &tailcfg.Hostinfo{Hostname: "h", RequestTags: tags},
+		}, key.NewMachine().Public())
+
+		return node, err
+	}
+
+	node, err := join(userKey, "tag:base")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"tag:base"}, node.Tags().AsSlice())
+	assert.False(t, node.UserID().Valid())
+	assert.False(t, node.Expiry().Valid())
+
+	node, err = join(baseKey, "tag:mid")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"tag:mid"}, node.Tags().AsSlice())
+
+	_, err = join(userKey, "tag:mid")
+	require.ErrorIs(t, err, ErrRequestedTagsInvalidOrNotPermitted, "a user owns only its tags")
+	_, err = join(baseKey, "tag:top")
+	require.ErrorIs(t, err, ErrRequestedTagsInvalidOrNotPermitted, "two hops")
+
+	c := registerForPAKRereg(t, s, userKey)
+	req := c.regReq
+	req.NodeKey = key.NewNode().Public()
+	req.Hostinfo = &tailcfg.Hostinfo{Hostname: "h1", RequestTags: []string{"tag:base"}}
+	_, _, err = s.HandleNodeFromPreAuthKey(req, c.machineKey)
+	require.NoError(t, err)
+
+	ns, row := c.fields(t)
+	assert.Equal(t, []string{"tag:base"}, ns.Tags, "converted in place")
+	assert.Equal(t, []string{"tag:base"}, row.Tags)
+	assert.Nil(t, ns.UserID)
+}
+
+// TestUserKeyOnTaggedMachine: under its own node key a tagged node only wakes,
+// whatever user key it sends. With a new node key, a key that speaks for it
+// (the user an admin tagged it from) takes it back; another user's key gets a
+// device of its own beside it. An expired node is asked for a new node key
+// first.
+func TestUserKeyOnTaggedMachine(t *testing.T) {
+	for _, adminTagged := range []bool{false, true} {
+		for _, mode := range []string{"expired", "rotated", "wake"} {
+			t.Run(fmt.Sprintf("admin=%t/%s", adminTagged, mode), func(t *testing.T) {
+				s := newRetagTestState(t)
+				user := s.CreateUserForTest("former-owner")
+
+				var owner *types.UserID
+
+				tags := []string{"tag:prod"}
+
+				if adminTagged {
+					owner = user.TypedID()
+					tags = nil
+				}
+
+				original, err := s.CreatePreAuthKey(owner, true, true, nil, tags)
+				require.NoError(t, err)
+
+				c := registerForPAKRereg(t, s, original)
+				if adminTagged {
+					_, err = s.SetPolicy([]byte(`{"tagOwners":{"tag:prod":["former-owner@"]}}`))
+					require.NoError(t, err)
+					_, _, err = s.SetNodeTags(c.node.ID(), []string{"tag:prod"})
+					require.NoError(t, err)
+				} else {
+					user = s.CreateUserForTest("guest")
+				}
+
+				presented, err := s.CreatePreAuthKey(user.TypedID(), false, false, nil, nil)
+				require.NoError(t, err)
+
+				req := c.regReq
+				req.Auth = &tailcfg.RegisterResponseAuth{AuthKey: presented.Key}
+
+				switch mode {
+				case "expired":
+					past := time.Now().Add(-time.Hour)
+					_, _, err = s.ExpireNodeAt(c.node.ID(), past)
+					require.NoError(t, err)
+				case "rotated":
+					req.NodeKey = key.NewNode().Public()
+				}
+
+				beforeCache, beforeDB := c.fields(t)
+
+				got, _, err := s.HandleNodeFromPreAuthKey(req, c.machineKey)
+
+				afterCache, afterDB := c.fields(t)
+				assert.Equal(t, afterCache, afterDB, "NodeStore and database agree")
+
+				storedKey, keyErr := s.GetPreAuthKeyByID(presented.ID)
+				require.NoError(t, keyErr)
+
+				switch {
+				case mode == "expired":
+					require.ErrorIs(t, err, ErrNodeKeyExpired)
+					assert.Equal(t, beforeCache, afterCache)
+					assert.Equal(t, beforeDB, afterDB)
+					assert.False(t, storedKey.Used)
+					assert.Equal(t, 1, s.ListNodes().Len())
+				case mode == "wake":
+					require.NoError(t, err)
+					assert.Equal(t, original.ID, *afterCache.AuthKeyID)
+					assert.Equal(t, beforeCache.Tags, afterCache.Tags)
+					assert.Equal(t, beforeCache.Expiry, afterCache.Expiry)
+					assert.False(t, storedKey.Used)
+					assert.Equal(t, 1, s.ListNodes().Len())
+				case !adminTagged:
+					require.NoError(t, err)
+					assert.NotEqual(t, c.node.ID(), got.ID(), "a device of its own")
+					assert.False(t, got.IsTagged())
+					assert.Equal(t, user.ID, got.UserID().Get())
+					assert.Equal(t, beforeCache.NodeKey, afterCache.NodeKey, "the tagged node is untouched")
+					assert.Equal(t, beforeCache.Tags, afterCache.Tags)
+					assert.Equal(t, beforeCache.AuthKeyID, afterCache.AuthKeyID)
+					assert.True(t, storedKey.Used)
+					assert.Equal(t, 2, s.ListNodes().Len())
+				default:
+					require.NoError(t, err)
+					assert.Equal(t, c.node.ID(), got.ID(), "converted in place")
+					assert.Empty(t, afterCache.Tags)
+					require.NotNil(t, afterCache.UserID)
+					assert.Equal(t, user.ID, *afterCache.UserID)
+					assert.Equal(t, req.NodeKey, afterCache.NodeKey)
+					assert.Equal(t, 1, s.ListNodes().Len())
+				}
+			})
+		}
+	}
+}
+
+// TestPAKWakeRechecksAuthorityAtMutation: another user's key that wakes a
+// live tagged node is asked for a new node key when an expiry lands before
+// the writer runs.
+func TestPAKWakeRechecksAuthorityAtMutation(t *testing.T) {
+	s := newRetagTestState(t)
+	original, err := s.CreatePreAuthKey(nil, true, false, nil, []string{"tag:prod"})
+	require.NoError(t, err)
+	c := registerForPAKRereg(t, s, original)
+
+	guest := s.CreateUserForTest("guest")
+	guestKey, err := s.CreatePreAuthKey(guest.TypedID(), true, false, nil, nil)
+	require.NoError(t, err)
+
+	view, pak := c.lookup(t, guestKey.Key)
+
+	past := time.Now().Add(-time.Hour)
+	_, _, err = s.ExpireNodeAt(c.node.ID(), past)
+	require.NoError(t, err)
+
+	beforeCache, beforeDB := c.fields(t)
+	_, err = c.reregister(view, pak, c.regReq)
+	require.ErrorIs(t, err, ErrNodeKeyExpired)
+
+	afterCache, afterDB := c.fields(t)
+	assert.Equal(t, beforeCache, afterCache)
+	assert.Equal(t, beforeDB, afterDB)
+}
+
+// TestExpiredNodeSameKeyLoginAsksForNewKey: an expired node that logs in
+// under its old node key is asked for a new one and changes nothing, even
+// with a valid key; the login with the new key then renews it.
+func TestExpiredNodeSameKeyLoginAsksForNewKey(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tagged=%t", tagged), func(t *testing.T) {
+			s := newRetagTestState(t)
+
+			var (
+				owner *types.UserID
+				tags  []string
+			)
+
+			if tagged {
+				tags = []string{"tag:prod"}
+			} else {
+				owner = s.CreateUserForTest("expired-user").TypedID()
+			}
+
+			pak, err := s.CreatePreAuthKey(owner, true, false, nil, tags)
+			require.NoError(t, err)
+
+			c := registerForPAKRereg(t, s, pak)
+			past := time.Now().Add(-time.Hour)
+			_, _, err = s.ExpireNodeAt(c.node.ID(), past)
+			require.NoError(t, err)
+
+			beforeCache, beforeDB := c.fields(t)
+
+			_, _, err = s.HandleNodeFromPreAuthKey(c.regReq, c.machineKey)
+			require.ErrorIs(t, err, ErrNodeKeyExpired)
+
+			afterCache, afterDB := c.fields(t)
+			assert.Equal(t, beforeCache, afterCache)
+			assert.Equal(t, beforeDB, afterDB)
+
+			req := c.regReq
+			req.NodeKey = key.NewNode().Public()
+			node, _, err := s.HandleNodeFromPreAuthKey(req, c.machineKey)
+			require.NoError(t, err)
+			assert.Equal(t, c.node.ID(), node.ID())
+			assert.False(t, node.IsExpired())
+		})
+	}
+}
+
+// TestUntaggingReauthStoresNilTags pins that a login which takes a tagged
+// node back stores nil tags, like every other untagging path: a session
+// rendered before the change holds nil, and a fresh one must not see a
+// different empty list.
+func TestUntaggingReauthStoresNilTags(t *testing.T) {
+	dbPath := t.TempDir() + "/headscale.db"
+	cfg := persistTestConfig(dbPath)
+
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
+	require.NoError(t, err)
+
+	user := database.CreateUserForTest("untag-user")
+	node := database.CreateRegisteredNodeForTest(user, "untag-node")
+	machineKey := node.MachineKey
+	nodeKey := node.NodeKey
+	discoKey := node.DiscoKey
+
+	require.NoError(t, database.Close())
+
+	s, err := NewState(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+
+	seeded, ok := s.nodeStore.UpdateNode(node.ID, func(n *types.Node) {
+		n.Tags = []string{"tag:foo"}
+		n.UserID = nil
+		n.User = user
+	})
+	require.True(t, ok)
+	require.True(t, seeded.IsTagged(), "precondition: node must be tagged")
+
+	policy := fmt.Sprintf(`{"tagOwners":{"tag:foo":["%s@"]}}`, user.Name)
+	_, err = s.SetPolicy([]byte(policy))
+	require.NoError(t, err)
+
+	// A login with no requested tags takes the node back as the user's own.
+	regData := &types.RegistrationData{
+		MachineKey: machineKey,
+		NodeKey:    nodeKey,
+		DiscoKey:   discoKey,
+		Hostname:   "untag-node",
+		Hostinfo:   &tailcfg.Hostinfo{Hostname: "untag-node"},
+	}
+
+	authID := types.MustAuthID()
+	require.NoError(t, s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(regData)))
+
+	finalNode, _, err := s.HandleNodeFromAuthPath(
+		authID,
+		types.UserID(user.ID),
+		nil,
+		util.RegisterMethodOIDC,
+	)
+	require.NoError(t, err)
+	require.True(t, finalNode.Valid())
+
+	require.False(t, finalNode.IsTagged(), "the login must take the node back")
+	require.Nil(t, finalNode.AsStruct().Tags,
+		"an untagging reauth must store nil tags, as every other untagging path does")
+
+	stored, ok := s.GetNodeByID(node.ID)
+	require.True(t, ok)
+	require.Nil(t, stored.AsStruct().Tags, "the stored node must carry nil tags")
+}
+
+// TestTaggedNodeClaimByKeyMaker covers both ways a user takes a tagged node
+// back, a login and a key of the user's own: the maker of a key that tags
+// owned from the start may, as /api/headscale/v0 records the maker apart
+// from an owner; the maker of another user's key may not, once that user's
+// node is tagged, and the owner still may.
+func TestTaggedNodeClaimByKeyMaker(t *testing.T) {
+	type joined struct {
+		s       *State
+		machine key.MachinePublic
+		node    types.NodeView
+		users   map[string]*types.User
+	}
+
+	// tagsKey: a key that tags own, made by maker's API key.
+	tagsKey := func(t *testing.T) joined {
+		t.Helper()
+
+		s := newRetagTestState(t)
+		users := map[string]*types.User{"maker": s.CreateUserForTest("maker"), "other": s.CreateUserForTest("other")}
+		_, err := s.SetPolicy([]byte(`{"tagOwners":{"tag:prod":["maker@"]}}`))
+		require.NoError(t, err)
+
+		_, made, err := s.CreateAuthKeyIf(db.NewPreAuthKey{Tags: []string{"tag:prod"}, CreatedBy: users["maker"].TypedID()}, func(TagPolicy) error { return nil })
+		require.NoError(t, err)
+
+		machine := key.NewMachine().Public()
+		node, _, err := s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+			Auth:     &tailcfg.RegisterResponseAuth{AuthKey: made.Key},
+			NodeKey:  key.NewNode().Public(),
+			Hostinfo: &tailcfg.Hostinfo{Hostname: "tagged-node"},
+		}, machine)
+		require.NoError(t, err)
+		require.True(t, node.IsTagged())
+
+		return joined{s: s, machine: machine, node: node, users: users}
+	}
+
+	// ownerKey: owner's key, made by issuer's API key; the node is tagged
+	// after it joins.
+	ownerKey := func(t *testing.T) joined {
+		t.Helper()
+
+		s := newRetagTestState(t)
+		users := map[string]*types.User{"owner": s.CreateUserForTest("owner"), "issuer": s.CreateUserForTest("issuer")}
+		_, err := s.SetPolicy([]byte(`{"tagOwners":{"tag:prod":["owner@"]}}`))
+		require.NoError(t, err)
+
+		_, made, err := s.CreateAuthKeyIf(db.NewPreAuthKey{User: users["owner"].TypedID(), CreatedBy: users["issuer"].TypedID()}, func(TagPolicy) error { return nil })
+		require.NoError(t, err)
+
+		machine := key.NewMachine().Public()
+		node, _, err := s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+			Auth:     &tailcfg.RegisterResponseAuth{AuthKey: made.Key},
+			NodeKey:  key.NewNode().Public(),
+			Hostinfo: &tailcfg.Hostinfo{Hostname: "owned-node"},
+		}, machine)
+		require.NoError(t, err)
+
+		node, _, err = s.SetNodeTags(node.ID(), []string{"tag:prod"})
+		require.NoError(t, err)
+		require.True(t, node.IsTagged())
+
+		return joined{s: s, machine: machine, node: node, users: users}
+	}
+
+	// The two callers of ClaimableBy, under a new node key.
+	paths := map[string]func(t *testing.T, j joined, user *types.User) types.NodeView{
+		"login": func(t *testing.T, j joined, user *types.User) types.NodeView {
+			t.Helper()
+
+			authID := types.MustAuthID()
+			require.NoError(t, j.s.SetAuthCacheEntry(authID, types.NewRegisterAuthRequest(&types.RegistrationData{
+				MachineKey: j.machine,
+				NodeKey:    key.NewNode().Public(),
+				Hostname:   "relogin",
+				Hostinfo:   &tailcfg.Hostinfo{Hostname: "relogin"},
+			})))
+
+			node, _, err := j.s.HandleNodeFromAuthPath(authID, types.UserID(user.ID), nil, util.RegisterMethodOIDC)
+			require.NoError(t, err)
+
+			return node
+		},
+		"user's key": func(t *testing.T, j joined, user *types.User) types.NodeView {
+			t.Helper()
+
+			pak, err := j.s.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+			require.NoError(t, err)
+
+			node, _, err := j.s.HandleNodeFromPreAuthKey(tailcfg.RegisterRequest{
+				Auth:     &tailcfg.RegisterResponseAuth{AuthKey: pak.Key},
+				NodeKey:  key.NewNode().Public(),
+				Hostinfo: &tailcfg.Hostinfo{Hostname: "relogin"},
+			}, j.machine)
+			require.NoError(t, err)
+
+			return node
+		},
+	}
+
+	tests := []struct {
+		name   string
+		join   func(*testing.T) joined
+		user   string
+		claims bool
+	}{
+		{"the maker of a key for tags", tagsKey, "maker", true},
+		{"another user, key for tags", tagsKey, "other", false},
+		{"the issuer of the owner's key", ownerKey, "issuer", false},
+		{"the owner of the key", ownerKey, "owner", true},
+	}
+
+	for _, tt := range tests {
+		for path, login := range paths {
+			t.Run(tt.name+"/"+path, func(t *testing.T) {
+				j := tt.join(t)
+				user := j.users[tt.user]
+
+				got := login(t, j, user)
+				assert.Equal(t, user.ID, got.UserID().Get(), "the device is the user's")
+
+				if tt.claims {
+					assert.Equal(t, j.node.ID(), got.ID(), "the user takes the tagged node back")
+					assert.Equal(t, 1, j.s.ListNodes().Len())
+
+					return
+				}
+
+				assert.NotEqual(t, j.node.ID(), got.ID(), "the user gets a device of their own")
+
+				current, ok := j.s.GetNodeByID(j.node.ID())
+				require.True(t, ok)
+				assert.True(t, current.IsTagged(), "the tagged node is untouched")
+				assert.Equal(t, 2, j.s.ListNodes().Len())
+			})
+		}
 	}
 }

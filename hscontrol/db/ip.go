@@ -138,22 +138,34 @@ func NewIPAllocator(
 }
 
 func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
 	var (
 		err  error
 		ret4 *netip.Addr
 		ret6 *netip.Addr
 	)
 
+	prev4 := i.prev4
+
 	if i.prefix4 != nil {
-		ret4, err = i.allocateNext(&i.prev4, i.prefix4)
+		ret4, err = i.allocateNextLocked(&i.prev4, i.prefix4)
 		if err != nil {
 			return nil, nil, fmt.Errorf("allocating IPv4 address: %w", err)
 		}
 	}
 
 	if i.prefix6 != nil {
-		ret6, err = i.allocateNext(&i.prev6, i.prefix6)
+		ret6, err = i.allocateNextLocked(&i.prev6, i.prefix6)
 		if err != nil {
+			// ret4 never reaches a caller, so nothing would ever free it, and
+			// sequential allocation does not wrap back to it on its own.
+			if ret4 != nil {
+				i.usedIPs.Remove(*ret4)
+				i.prev4 = prev4
+			}
+
 			return nil, nil, fmt.Errorf("allocating IPv6 address: %w", err)
 		}
 	}
@@ -171,6 +183,11 @@ func (i *IPAllocator) allocateNext(prev *netip.Addr, prefix *netip.Prefix) (*net
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	return i.allocateNextLocked(prev, prefix)
+}
+
+// allocateNextLocked is [IPAllocator.allocateNext] for a caller holding i.mu.
+func (i *IPAllocator) allocateNextLocked(prev *netip.Addr, prefix *netip.Prefix) (*netip.Addr, error) {
 	ret, err := i.next(*prev, prefix)
 	if err != nil {
 		return nil, err
@@ -209,36 +226,50 @@ func (i *IPAllocator) next(prev netip.Addr, prefix *netip.Prefix) (*netip.Addr, 
 	// starting point at random and then scans deterministically: this keeps
 	// the loop finite, so an exhausted prefix returns ErrCouldNotAllocateIP
 	// instead of re-drawing in-prefix addresses forever under i.mu.
+	if !prefix.Contains(ip) {
+		ip = prefix.Masked().Addr()
+	}
+
+	// The via range is a /64 the client reads as IPv4 routes mapped into
+	// IPv6, never as a node's address: start past it, and cross it whole
+	// when the walk reaches it, as one address at a time would never get
+	// across.
+	ip = pastVia(ip)
+	if !prefix.Contains(ip) {
+		ip = prefix.Masked().Addr()
+	}
+
 	start := ip
 	for {
-		if prefix.Contains(ip) && !set.Contains(ip) && !isTailscaleReservedIP(ip) {
+		if !set.Contains(ip) && !isTailscaleReservedIP(ip) {
 			i.usedIPs.Add(ip)
 
 			return &ip, nil
 		}
 
-		ip = ip.Next()
+		ip = pastVia(ip.Next())
 
-		switch i.strategy {
-		case types.IPAllocationStrategySequential:
-			// Sequential allocation never wraps: walking past the end of
-			// the prefix means the pool is exhausted.
-			if !prefix.Contains(ip) {
-				return nil, ErrCouldNotAllocateIP
-			}
-		case types.IPAllocationStrategyRandom:
-			// Random allocation wraps within the prefix so every address is
-			// examined exactly once; returning to the start means the prefix
-			// is exhausted.
-			if !prefix.Contains(ip) {
-				ip = prefix.Masked().Addr()
-			}
+		// Wrap so addresses freed behind the cursor can be reused.
+		if !prefix.Contains(ip) {
+			ip = prefix.Masked().Addr()
+		}
 
-			if ip == start {
-				return nil, ErrCouldNotAllocateIP
-			}
+		if ip == start {
+			return nil, ErrCouldNotAllocateIP
 		}
 	}
+}
+
+// pastVia is ip, unless it is inside the via range, in which case it is
+// the first address after it. A walk that lands in the range jumps over
+// it whole; a start inside it begins past it, so the walk's termination
+// on its start still holds.
+func pastVia(ip netip.Addr) netip.Addr {
+	if r := tsaddr.TailscaleViaRange(); r.Contains(ip) {
+		return netipx.RangeOfPrefix(r).To().Next()
+	}
+
+	return ip
 }
 
 func randomNext(pfx netip.Prefix) (netip.Addr, error) {
@@ -288,6 +319,9 @@ func randomNext(pfx netip.Prefix) (netip.Addr, error) {
 	return ip, nil
 }
 
+// isTailscaleReservedIP names the single addresses no node may hold. The
+// via range is not among them: the walk jumps it whole ([pastVia]), as one
+// address at a time would never get across, so it is excluded once there.
 func isTailscaleReservedIP(ip netip.Addr) bool {
 	return tsaddr.ChromeOSVMRange().Contains(ip) ||
 		tsaddr.TailscaleServiceIP() == ip ||
@@ -303,6 +337,8 @@ func isTailscaleReservedIP(ip netip.Addr) bool {
 // it will be added.
 // If a prefix type has been removed (IPv4 or IPv6), it
 // will remove the IPs in that family from the node.
+//
+// TODO(0.33): remove with /api/v1, the only caller of State.BackfillNodeIPs.
 func (db *HSDatabase) BackfillNodeIPs(i *IPAllocator) ([]string, error) {
 	var (
 		err error
@@ -380,6 +416,16 @@ func (db *HSDatabase) BackfillNodeIPs(i *IPAllocator) ([]string, error) {
 	})
 
 	return ret, err
+}
+
+// InUseForTesting reports whether ip is handed out.
+func (i *IPAllocator) InUseForTesting(ip netip.Addr) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	set, err := i.usedIPs.IPSet()
+
+	return err == nil && set.Contains(ip)
 }
 
 func (i *IPAllocator) FreeIPs(ips []netip.Addr) {

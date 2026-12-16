@@ -1,28 +1,42 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"os"
 
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/juanfont/headscale/hscontrol/util"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-// SetPolicy sets the policy in the database.
+// SetPolicy replaces the policy in the database. Only the newest row is
+// ever read, so older ones are removed rather than kept as history.
 func (hsdb *HSDatabase) SetPolicy(policy string) (*types.Policy, error) {
-	// Create a new policy.
-	p := types.Policy{
-		Data: policy,
-	}
+	return hsdb.SetPolicyContext(context.Background(), policy)
+}
 
-	err := hsdb.DB.Clauses(clause.Returning{}).Create(&p).Error
-	if err != nil {
-		return nil, err
-	}
+// SetPolicyContext is [HSDatabase.SetPolicy] that ends with ctx.
+func (hsdb *HSDatabase) SetPolicyContext(ctx context.Context, policy string) (*types.Policy, error) {
+	return Write(hsdb.DB.WithContext(ctx), func(tx *gorm.DB) (*types.Policy, error) {
+		p := types.Policy{
+			Data: policy,
+		}
 
-	return &p, nil
+		err := tx.Clauses(clause.Returning{}).Create(&p).Error
+		if err != nil {
+			return nil, err
+		}
+
+		// Unscoped: a soft delete would keep the data. Deleting by id
+		// never removes a newer row from a concurrent writer.
+		err = tx.Unscoped().Where("id < ?", p.ID).Delete(&types.Policy{}).Error
+		if err != nil {
+			return nil, err
+		}
+
+		return &p, nil
+	})
 }
 
 // GetPolicy returns the latest policy in the database.
@@ -67,7 +81,7 @@ func PolicyBytes(tx *gorm.DB, cfg *types.Config) ([]byte, error) {
 			return nil, nil
 		}
 
-		absPath := util.AbsolutePathFromConfigPath(path)
+		absPath := cfg.AbsPath(path)
 
 		return os.ReadFile(absPath)
 
