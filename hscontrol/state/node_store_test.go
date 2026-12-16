@@ -2,16 +2,19 @@ package state
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/juanfont/headscale/hscontrol/db"
 	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
@@ -29,7 +32,7 @@ func TestSnapshotFromNodes(t *testing.T) {
 	tests := []struct {
 		name      string
 		setupFunc func() (map[types.NodeID]types.Node, PeersFunc)
-		validate  func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot Snapshot)
+		validate  func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot *Snapshot)
 	}{
 		{
 			name: "empty nodes",
@@ -41,7 +44,7 @@ func TestSnapshotFromNodes(t *testing.T) {
 
 				return nodes, peersFunc
 			},
-			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot Snapshot) { //nolint:thelper
+			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot *Snapshot) { //nolint:thelper
 				assert.Empty(t, snapshot.nodesByID)
 				assert.Empty(t, snapshot.allNodes)
 				assert.Empty(t, snapshot.peersByNode)
@@ -57,7 +60,7 @@ func TestSnapshotFromNodes(t *testing.T) {
 
 				return nodes, allowAllPeersFunc
 			},
-			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot Snapshot) { //nolint:thelper
+			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot *Snapshot) { //nolint:thelper
 				assert.Len(t, snapshot.nodesByID, 1)
 				assert.Len(t, snapshot.allNodes, 1)
 				assert.Len(t, snapshot.peersByNode, 1)
@@ -80,7 +83,7 @@ func TestSnapshotFromNodes(t *testing.T) {
 
 				return nodes, allowAllPeersFunc
 			},
-			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot Snapshot) { //nolint:thelper
+			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot *Snapshot) { //nolint:thelper
 				assert.Len(t, snapshot.nodesByID, 2)
 				assert.Len(t, snapshot.allNodes, 2)
 				assert.Len(t, snapshot.peersByNode, 2)
@@ -105,7 +108,7 @@ func TestSnapshotFromNodes(t *testing.T) {
 
 				return nodes, allowAllPeersFunc
 			},
-			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot Snapshot) { //nolint:thelper
+			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot *Snapshot) { //nolint:thelper
 				assert.Len(t, snapshot.nodesByID, 3)
 				assert.Len(t, snapshot.allNodes, 3)
 				assert.Len(t, snapshot.peersByNode, 3)
@@ -134,7 +137,7 @@ func TestSnapshotFromNodes(t *testing.T) {
 
 				return nodes, peersFunc
 			},
-			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot Snapshot) { //nolint:thelper
+			validate: func(t *testing.T, nodes map[types.NodeID]types.Node, snapshot *Snapshot) { //nolint:thelper
 				assert.Len(t, snapshot.nodesByID, 4)
 				assert.Len(t, snapshot.allNodes, 4)
 				assert.Len(t, snapshot.peersByNode, 4)
@@ -178,6 +181,7 @@ func createTestNode(nodeID types.NodeID, userID uint, username, hostname string)
 	ipv6 := netip.MustParseAddr("fd7a:115c:a1e0::1")
 
 	return types.Node{
+		Approved:   true,
 		ID:         nodeID,
 		MachineKey: machineKey.Public(),
 		NodeKey:    nodeKey.Public(),
@@ -1475,21 +1479,21 @@ func TestHealthOnlyWriteReusesPeerMap(t *testing.T) {
 		// Simulate BatchSetNodeHealth setter semantics with the same
 		// stored value. healthSetter(healthy=true) sets Unhealthy=false;
 		// node already has Unhealthy=false.
-		healthSetter(true)(n)
+		healthSetter(HealthVerdict{Healthy: true})(n)
 	})
 	require.True(t, ok)
 
 	// Healthy -> unhealthy (real transition): election must run, but
 	// relation must NOT be recomputed (Unhealthy is election-relevant,
 	// not relation-relevant).
-	_, ok = store.UpdateNode(1, healthSetter(false))
+	_, ok = store.UpdateNode(1, healthSetter(HealthVerdict{}))
 	require.True(t, ok)
 	primary, ok = store.PrimaryRouteFor(pfx)
 	require.True(t, ok)
 	require.Equal(t, types.NodeID(2), primary)
 
 	// Unhealthy -> unhealthy (no-op): no relation rebuild.
-	_, ok = store.UpdateNode(1, healthSetter(false))
+	_, ok = store.UpdateNode(1, healthSetter(HealthVerdict{}))
 	require.True(t, ok)
 
 	require.Equal(t, int64(0), peersCalls.Load(),
@@ -1540,7 +1544,7 @@ func BenchmarkSnapshotPayloadDense(b *testing.B) {
 		b.ResetTimer()
 
 		for b.Loop() {
-			next := snapshotFromNodes(nodes, allowAllPeersFunc, &previous, true, true)
+			next := snapshotFromNodes(nodes, allowAllPeersFunc, previous, true, true)
 			previous = next
 		}
 	})
@@ -1581,8 +1585,8 @@ func TestRebuildPeerMapsAfterStopReturns(t *testing.T) {
 }
 
 // TestUpdateNodeRecomputesPeersOnlyForRelationInputs pins which fields make a
-// write recompute peer adjacency: the inputs that force a peer-map rebuild
-// (an announced but unapproved route is included on purpose).
+// write recompute peer adjacency: only inputs read by the policy require
+// a peer-map rebuild.
 func TestUpdateNodeRecomputesPeersOnlyForRelationInputs(t *testing.T) {
 	subnet := netip.MustParsePrefix("10.77.0.0/24")
 
@@ -1615,6 +1619,13 @@ func TestUpdateNodeRecomputesPeersOnlyForRelationInputs(t *testing.T) {
 			name: "announced route",
 			mutate: func(n *types.Node) {
 				n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{subnet}}
+			},
+		},
+		{
+			name: "announced and approved route",
+			mutate: func(n *types.Node) {
+				n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{subnet}}
+				n.ApprovedRoutes = []netip.Prefix{subnet}
 			},
 			wantRecompute: true,
 		},
@@ -1676,6 +1687,53 @@ func TestUpdateNodeDiff(t *testing.T) {
 	assert.False(t, before.Valid())
 }
 
+func TestUpdateNodeDiffSharesUnchangedRoutes(t *testing.T) {
+	node := createTestNode(1, 1, "user1", "node1")
+	peer := createTestNode(2, 2, "user2", "node2")
+	announced := make([]netip.Prefix, 2048)
+
+	ip := netip.MustParseAddr("10.0.0.0")
+	for i := range announced {
+		announced[i] = netip.PrefixFrom(ip, 32)
+		ip = ip.Next()
+	}
+
+	node.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: announced}
+	node.ApprovedRoutes = []netip.Prefix{announced[0]}
+	lastSeen := time.Now().Add(-time.Minute)
+	node.LastSeen = &lastSeen
+
+	var peerBuilds atomic.Int64
+
+	store := NewNodeStore(types.Nodes{&node, &peer},
+		func(nodes []types.NodeView) map[types.NodeID][]types.NodeID {
+			peerBuilds.Add(1)
+
+			return allowAllPeersFunc(nodes)
+		}, TestBatchSize, TestBatchTimeout)
+	store.Start()
+
+	defer store.Stop()
+
+	peerBuilds.Store(0)
+
+	published := store.data.Load()
+	now := time.Now()
+	before, after, ok := store.UpdateNodeDiff(1, func(n *types.Node) {
+		n.LastSeen = &now
+	})
+	require.True(t, ok)
+	assert.Equal(t, before.AnnouncedRoutes().MapKey(), after.AnnouncedRoutes().MapKey())
+	assert.Equal(t, views.SliceOf(published.nodesByID[1].Hostinfo.RoutableIPs).MapKey(),
+		after.AnnouncedRoutes().MapKey())
+	assert.Equal(t, lastSeen, before.LastSeen().Get())
+	assert.Equal(t, lastSeen, *published.nodesByID[1].LastSeen)
+	assert.Equal(t, now, after.LastSeen().Get())
+	assert.Zero(t, peerBuilds.Load())
+	assert.Same(t, &published.peersByNode[1][0], &store.data.Load().peersByNode[1][0])
+	assert.Equal(t, now, store.ListPeers(2).At(0).LastSeen().Get())
+}
+
 // TestListPeersExcludesSelf proves a node is never returned among its own
 // peers, on both the snapshot path and the explicit peer-ID path.
 //
@@ -1688,14 +1746,14 @@ func TestListPeersExcludesSelf(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
 	require.NoError(t, err)
 
 	user := database.CreateUserForTest("peer-user")
 	nodes := database.CreateRegisteredNodesForTest(user, 3, "peer-node")
 	require.NoError(t, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -1776,7 +1834,8 @@ func checkAdjacencyMatchesFullBuild(t fatalfer, store *NodeStore, pol string, us
 		t.Fatalf("fresh policy: %v", err)
 	}
 
-	want := fresh.BuildPeerMap(nodes)
+	approved := slices.DeleteFunc(slices.Clone(snap.allNodes), func(n types.NodeView) bool { return !n.Approved() })
+	want := fresh.BuildPeerMap(views.SliceOf(approved))
 
 	for id := range snap.nodesByID {
 		got := slices.Sorted(slices.Values(snap.peersByNode[id]))
@@ -1788,7 +1847,7 @@ func checkAdjacencyMatchesFullBuild(t fatalfer, store *NodeStore, pol string, us
 	}
 }
 
-// Policy shapes shared by TestNodeStoreAdjacencyMatchesFullBuild and the
+// Policy shapes shared by TestRapidNodeStoreAdjacencyMatchesFullBuild and the
 // NodeStore write benchmarks below: a global ACL, autogroup:self, and a
 // via grant. hscontrol/policy/v2/policy_test.go keeps its own copy since
 // test packages can't share one.
@@ -1809,14 +1868,14 @@ const (
 		"grants": [{"src": ["u2@"], "dst": ["10.33.0.0/24"], "ip": ["*"], "via": ["tag:router"]}]}`
 )
 
-// TestNodeStoreAdjacencyMatchesFullBuild drives random node mutations
+// TestRapidNodeStoreAdjacencyMatchesFullBuild drives random node mutations
 // through a real [NodeStore] wired to a real [policyv2.PolicyManager] and
 // checks, after every step, that the resulting adjacency — including
 // whatever [NodeStore] served from its reused-peers path — matches a
 // fresh [policyv2.PolicyManager.BuildPeerMap] over the same nodes. This is
 // the safety net for later NodeStore/policy changes: divergence here is a
 // real bug in the shipped reuse path.
-func TestNodeStoreAdjacencyMatchesFullBuild(t *testing.T) {
+func TestRapidNodeStoreAdjacencyMatchesFullBuild(t *testing.T) {
 	users := []types.User{
 		{ID: 1, Name: "u1"},
 		{ID: 2, Name: "u2"},
@@ -1850,7 +1909,7 @@ func TestNodeStoreAdjacencyMatchesFullBuild(t *testing.T) {
 				steps := rapid.IntRange(1, 20).Draw(rt, "steps")
 				for range steps {
 					id := types.NodeID(rapid.IntRange(1, 6).Draw(rt, "id")) //nolint:gosec // safe conversion in test
-					switch rapid.IntRange(0, 5).Draw(rt, "op") {
+					switch rapid.IntRange(0, 6).Draw(rt, "op") {
 					case 0: // payload only
 						store.UpdateNode(id, func(n *types.Node) { n.LastSeen = new(time.Now()) })
 					case 1: // tag
@@ -1873,6 +1932,8 @@ func TestNodeStoreAdjacencyMatchesFullBuild(t *testing.T) {
 						store.UpdateNode(id, func(n *types.Node) {
 							n.Endpoints = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:41641")}
 						})
+					case 6:
+						store.UpdateNode(id, func(n *types.Node) { n.Approved = !n.Approved })
 					}
 
 					// Check before syncPolicy: the write's own snapshot must
@@ -1900,20 +1961,24 @@ func TestNodeStoreAdjacencyMatchesFullBuild(t *testing.T) {
 //   - "payload": neither; a write can reuse the previous peer adjacency.
 //
 // A field missing here fails TestUpdateChangesCoversEveryNodeField:
-// classify it, and if it is a relation input, teach HasPolicyChange or
-// HasNetworkChanges about it before updateChanges can let NodeStore
-// reuse peer adjacency across the write.
+// classify it, and if it is a relation input, teach HasPolicyChange
+// about it before updateChanges can let NodeStore reuse peer adjacency
+// across the write.
 var nodeFieldImpact = map[string]string{
 	"ID": "relation", "IPv4": "relation", "IPv6": "relation",
 	"UserID": "relation", "User": "relation", "Tags": "relation",
-	"ApprovedRoutes": "relation", "Hostinfo": "relation",
-	"IsOnline": "election", "Unhealthy": "election",
+	"ApprovedRoutes": "relation", "Hostinfo": "relation", "Approved": "relation",
+	"AutoApprovedRoutes": "payload",
+	"IsOnline":           "election", "Unhealthy": "election",
 	"MachineKey": "payload", "NodeKey": "payload", "DiscoKey": "payload",
 	"Endpoints": "payload", "Hostname": "payload", "GivenName": "payload",
-	"RegisterMethod": "payload", "AuthKeyID": "payload", "AuthKey": "payload",
-	"Expiry": "payload", "LastSeen": "payload", "CreatedAt": "payload",
+	"LastControlAddress": "payload",
+	"RegisterMethod":     "payload", "AuthKeyID": "payload", "AuthKey": "payload", "CreatedByUserID": "payload",
+	"Ephemeral": "payload",
+	"Expiry":    "election", "KeyExpiryDisabled": "election", "LastSeen": "payload", "CreatedAt": "payload",
 	"UpdatedAt": "payload", "DeletedAt": "payload",
-	"ActiveSessions": "payload", "SessionEpoch": "payload",
+	"ActiveSessions": "payload", "SessionEpoch": "payload", "SessionStart": "election",
+	"CapVer": "payload",
 }
 
 // TestUpdateChangesCoversEveryNodeField guards against a new types.Node
@@ -1954,21 +2019,19 @@ func TestUpdateChangesReportsRelationFields(t *testing.T) {
 			n.ApprovedRoutes = []netip.Prefix{pfx}
 		}, wantRelation: true, wantElection: true},
 		{
-			// Announcing a route the policy has not approved does not
-			// change who can access it (SubnetRoutes/ExitRoutes, which
-			// gate HasPolicyChange, stay empty), but HasNetworkChanges
-			// tracks the raw announcement so a later approval sees a
-			// fresh Hostinfo rather than one NodeStore decided to reuse.
+			// Policy reads served routes; a later approval triggers its own rebuild.
 			name: "announced but not approved route",
 			mutate: func(n *types.Node) {
 				n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{pfx}}
 			},
-			wantRelation: true, wantElection: true,
 		},
 		{name: "online", mutate: func(n *types.Node) { n.IsOnline = new(true) }, wantElection: true},
 		{name: "unhealthy", mutate: func(n *types.Node) { n.Unhealthy = true }, wantElection: true},
+		{name: "expiry", mutate: func(n *types.Node) { n.Expiry = new(time.Now().Add(-time.Minute)) }, wantElection: true},
+		{name: "session start", mutate: func(n *types.Node) { n.SessionStart = time.Now() }, wantElection: true},
 		{name: "endpoint", mutate: func(n *types.Node) { n.Endpoints = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:1")} }},
 		{name: "lastseen", mutate: func(n *types.Node) { n.LastSeen = new(time.Now()) }},
+		{name: "last control address", mutate: func(n *types.Node) { n.LastControlAddress = new(netip.MustParseAddr("203.0.113.10")) }},
 	}
 
 	for _, tt := range tests {
@@ -2029,15 +2092,20 @@ func benchNodes(n int) ([]types.User, types.Nodes) {
 // (lastseen) should cost far fewer builds than a relation-changing one
 // (route, tag).
 func BenchmarkNodeStoreWrite(b *testing.B) {
-	users, nodes := benchNodes(617)
-
 	for _, kind := range []struct {
-		name   string
-		mutate func(i int, n *types.Node)
+		name      string
+		announced int
+		mutate    func(i int, n *types.Node)
 	}{
 		{name: "lastseen", mutate: func(_ int, n *types.Node) {
 			n.LastSeen = new(time.Now())
 		}},
+		{
+			name: "lastseen-many-routes", announced: 4096,
+			mutate: func(_ int, n *types.Node) {
+				n.LastSeen = new(time.Now())
+			},
+		},
 		{name: "route", mutate: func(i int, n *types.Node) {
 			subnet := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(200 + i%50), 0, 0}), 24) //nolint:gosec
 			n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{subnet}}
@@ -2053,6 +2121,17 @@ func BenchmarkNodeStoreWrite(b *testing.B) {
 			n.UserID, n.User = nil, nil
 		}},
 	} {
+		users, nodes := benchNodes(617)
+		if kind.announced > 0 {
+			nodes[0].Hostinfo.RoutableIPs = make([]netip.Prefix, kind.announced)
+
+			ip := netip.MustParseAddr("10.0.0.0")
+			for i := range kind.announced {
+				nodes[0].Hostinfo.RoutableIPs[i] = netip.PrefixFrom(ip, 32)
+				ip = ip.Next()
+			}
+		}
+
 		b.Run(fmt.Sprintf("%s/n=%d", kind.name, len(nodes)), func(b *testing.B) {
 			var calls atomic.Int64
 
@@ -2147,14 +2226,14 @@ func newPeerBuildTestState(t *testing.T) (*State, []types.NodeID, *atomic.Int64)
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
 	require.NoError(t, err)
 
 	user := database.CreateUserForTest("pb-user")
 	nodes := database.CreateRegisteredNodesForTest(user, 3, "pb-node")
 	require.NoError(t, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -2213,6 +2292,48 @@ func TestStatePolicyWriteBuildsPeersOnce(t *testing.T) {
 			checkStateAdjacencyMatchesFullBuild(t, s)
 		})
 	}
+}
+
+// TestStateRefreshDoesNotMovePolicyBack replays a writer that has already
+// moved the policy manager to the batch it is building, a snapshot not yet
+// published, when a caller whose write landed earlier refreshes the policy
+// from the published one. The caller must not move the policy manager back:
+// that recompiles, and the peer map rebuild it forces recompiles forward
+// again, so under churn every write paid for three compiles.
+func TestStateRefreshDoesNotMovePolicyBack(t *testing.T) {
+	s, ids, builds := newPeerBuildTestState(t)
+
+	genBefore := s.polMan.NodesGeneration()
+
+	_, ok := s.nodeStore.UpdateNode(ids[1], func(n *types.Node) { n.Tags = []string{"tag:a"} })
+	require.True(t, ok)
+
+	// The next batch, built but not yet published.
+	ahead := make(types.Nodes, 0, s.nodeStore.ListNodes().Len())
+	for _, nv := range s.nodeStore.ListNodes().All() {
+		ahead = append(ahead, nv.AsStruct())
+	}
+
+	for _, n := range ahead {
+		if n.ID == ids[2] {
+			n.Tags = []string{"tag:b"}
+		}
+	}
+
+	changed, err := s.polMan.SetNodes(ahead.ViewSlice())
+	require.NoError(t, err)
+	require.True(t, changed, "test sanity: the batch in flight moves the policy")
+
+	genAhead := s.polMan.NodesGeneration()
+
+	builds.Store(0)
+
+	c, err := s.updatePolicyManagerNodes(genBefore)
+	require.NoError(t, err)
+
+	assert.Equal(t, "policy", c.Type(), "the caller's write still moved the policy")
+	assert.Equal(t, genAhead, s.polMan.NodesGeneration(), "the caller's refresh must not recompile")
+	assert.Equal(t, int64(0), builds.Load(), "the caller's refresh must not force a peer map rebuild")
 }
 
 // TestStateConcurrentTagWritesEachReportPolicyChange runs two SetNodeTags
@@ -2327,7 +2448,7 @@ func TestBackfillNodeIPsReportsPolicyChange(t *testing.T) {
 	dbPath := t.TempDir() + "/headscale.db"
 	cfg := persistTestConfig(dbPath)
 
-	database, err := db.NewHeadscaleDatabase(cfg)
+	database, err := db.NewHeadscaleDatabase(t.Context(), cfg)
 	require.NoError(t, err)
 
 	user := database.CreateUserForTest("bf-user")
@@ -2337,7 +2458,7 @@ func TestBackfillNodeIPsReportsPolicyChange(t *testing.T) {
 	require.NoError(t, database.DB.Model(&types.Node{}).Where("1 = 1").Update("host_info", "{}").Error)
 	require.NoError(t, database.Close())
 
-	s, err := NewState(cfg)
+	s, err := NewState(t.Context(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
@@ -2485,47 +2606,6 @@ func TestPolicyCachesSurviveOldViewDuringBuild(t *testing.T) {
 	}
 }
 
-func BenchmarkNamedPeers(b *testing.B) {
-	for _, count := range []types.NodeID{1200, 12000, 14000} {
-		b.Run(strconv.FormatUint(uint64(count), 10), func(b *testing.B) {
-			store := &NodeStore{}
-			snapshot := &Snapshot{nodeViewsByID: make(map[types.NodeID]types.NodeView), peersByNode: map[types.NodeID][]types.NodeID{1: {}}}
-
-			for i := types.NodeID(2); i <= count; i++ {
-				id := i
-				node := &types.Node{ID: id}
-				snapshot.nodeViewsByID[id] = node.View()
-				snapshot.peersByNode[1] = append(snapshot.peersByNode[1], id)
-			}
-
-			store.data.Store(snapshot)
-			state := &State{nodeStore: store}
-
-			b.ReportAllocs()
-
-			for b.Loop() {
-				_ = state.ListPeers(1, count)
-			}
-		})
-	}
-}
-
-func TestListPeersAmongSnapshotVisibility(t *testing.T) {
-	store := &NodeStore{}
-	a, b, hidden := &types.Node{ID: 2}, &types.Node{ID: 3}, &types.Node{ID: 4}
-	snapshot := &Snapshot{nodeViewsByID: map[types.NodeID]types.NodeView{2: a.View(), 3: b.View(), 4: hidden.View()}, peersByNode: map[types.NodeID][]types.NodeID{1: {3, 2}}}
-	store.data.Store(snapshot)
-	peers := store.ListPeersAmong(1, []types.NodeID{1, 2, 2, 3, 4, 999})
-	require.Equal(t, 2, peers.Len())
-	require.Equal(t, types.NodeID(3), peers.At(0).ID())
-	require.Equal(t, types.NodeID(2), peers.At(1).ID())
-
-	replacement := &Snapshot{nodeViewsByID: snapshot.nodeViewsByID, peersByNode: map[types.NodeID][]types.NodeID{1: {3}}}
-	store.data.Store(replacement)
-	require.Zero(t, store.ListPeersAmong(1, []types.NodeID{2, 4}).Len())
-	require.Equal(t, 2, peers.Len(), "previous views remain immutable")
-}
-
 // nodeKeyIndexMismatch describes where snap's NodeKey index disagrees with its
 // node list, or returns "" when every listed node, and nothing else, is indexed.
 func nodeKeyIndexMismatch(snap *Snapshot) string {
@@ -2582,6 +2662,9 @@ func TestNodeStoreNodeKeyIndexMatchesNodes(t *testing.T) {
 				if msg != "" {
 					firstMismatch.CompareAndSwap(nil, &msg)
 				}
+
+				// A tight reader can starve the writer on one CPU.
+				runtime.Gosched()
 			}
 		})
 	}
@@ -2659,4 +2742,331 @@ func TestNodeStoreNodeKeyIndexMatchesNodes(t *testing.T) {
 	}
 
 	require.Empty(t, nodeKeyIndexMismatch(store.data.Load()))
+}
+
+// TestDeleteNodeReturnsPeersOfReplacedSnapshot pins that a delete reports the
+// node's peers in the snapshot it replaces: every node that may have been sent
+// it, read in the same write as the delete.
+func TestDeleteNodeReturnsPeersOfReplacedSnapshot(t *testing.T) {
+	nodes := types.Nodes{}
+
+	for id := types.NodeID(1); id <= 5; id++ {
+		n := createTestNode(id, 1, "user", fmt.Sprintf("node%d", id))
+		nodes = append(nodes, &n)
+	}
+
+	store := NewNodeStore(nodes, oddEvenPeersFunc, TestBatchSize, TestBatchTimeout)
+
+	store.Start()
+	defer store.Stop()
+
+	peers := store.DeleteNode(3)
+	slices.Sort(peers)
+	assert.Equal(t, []types.NodeID{1, 5}, peers, "odd node 3 is seen only by odd nodes")
+
+	assert.Equal(t, []types.NodeID{4}, store.DeleteNode(2))
+	assert.Empty(t, store.DeleteNode(42), "an unknown node has no peers")
+}
+
+var errStale = errors.New("stale")
+
+// TestNodeStoreGuardedWrites holds UpdateNodeIf and the claimed delete: a
+// check or a revision that refuses writes nothing, a name another node holds
+// is refused unless asked to bump, and a missing or claimed node is
+// ErrNodeNotFound.
+func TestNodeStoreGuardedWrites(t *testing.T) {
+	a, b := createTestNode(1, 1, "alice", "a"), createTestNode(2, 1, "alice", "b")
+	store := NewNodeStore(types.Nodes{&a, &b}, allowAllPeersFunc, TestBatchSize, TestBatchTimeout)
+
+	store.Start()
+	defer store.Stop()
+
+	_, err := store.UpdateNodeIf(1, "", false, func(n *types.Node) error {
+		n.GivenName = "changed"
+
+		return errStale
+	})
+	require.ErrorIs(t, err, errStale)
+
+	got, _ := store.GetNode(1)
+	assert.Equal(t, "a", got.GivenName(), "a refused update writes nothing")
+
+	ran := false
+	_, err = store.UpdateNodeIf(1, "0000000000000000", false, func(*types.Node) error {
+		ran = true
+
+		return nil
+	})
+	require.ErrorIs(t, err, ErrNodeRevisionChanged)
+	assert.False(t, ran, "an old revision does not run the update")
+
+	_, err = store.UpdateNodeIf(1, got.Revision(), false, func(n *types.Node) error {
+		n.GivenName = "b"
+
+		return nil
+	})
+	require.ErrorIs(t, err, ErrGivenNameTaken)
+
+	nv, err := store.UpdateNodeIf(1, got.Revision(), true, func(n *types.Node) error {
+		n.GivenName = "b"
+
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "b-1", nv.GivenName(), "bumped when asked")
+
+	_, err = store.UpdateNodeIf(9, "", false, func(*types.Node) error { return nil })
+	require.ErrorIs(t, err, ErrNodeNotFound)
+
+	_, err = store.BeginDeleteIf(2, "0000000000000000")
+	require.ErrorIs(t, err, ErrNodeRevisionChanged)
+
+	two, _ := store.GetNode(2)
+
+	claimed, err := store.BeginDeleteIf(2, two.Revision())
+	require.NoError(t, err)
+	assert.Equal(t, types.NodeID(2), claimed.ID())
+
+	_, err = store.BeginDeleteIf(2, "")
+	require.ErrorIs(t, err, ErrNodeNotFound, "claimed once")
+
+	_, err = store.UpdateNodeIf(2, "", false, func(*types.Node) error { return nil })
+	require.ErrorIs(t, err, ErrNodeNotFound, "an admin write to a claimed node")
+
+	_, err = store.SetGivenName(2, "renamed")
+	require.ErrorIs(t, err, ErrNodeNotFound, "a rename of a claimed node")
+
+	// What the node reports about itself still lands.
+	store.UpdateNode(2, func(n *types.Node) { n.Hostname = "reported" })
+
+	store.CancelDelete(2)
+
+	back, ok := store.GetNode(2)
+	require.True(t, ok)
+	assert.Equal(t, "reported", back.Hostname())
+	assert.Equal(t, "b", back.GivenName(), "given back with its name")
+
+	_, err = store.UpdateNodeIf(2, "", false, func(*types.Node) error { return nil })
+	require.NoError(t, err, "given back, it takes writes again")
+
+	_, err = store.BeginDeleteIf(2, "")
+	require.NoError(t, err)
+	assert.Equal(t, []types.NodeID{1}, store.DeleteNode(2))
+
+	_, err = store.BeginDeleteIf(2, "")
+	require.ErrorIs(t, err, ErrNodeNotFound)
+}
+
+// TestNodeStoreUpdateIfDeletedInBatch: a guarded update that a delete later
+// in its batch removed is not a success with nothing in it.
+func TestNodeStoreUpdateIfDeletedInBatch(t *testing.T) {
+	a := createTestNode(1, 1, "alice", "a")
+	store := NewNodeStore(types.Nodes{&a}, allowAllPeersFunc, 2, time.Hour)
+
+	store.Start()
+	defer store.Stop()
+
+	errs := make(chan error, 1)
+
+	go func() {
+		_, err := store.UpdateNodeIf(1, "", false, func(*types.Node) error { return nil })
+		errs <- err
+	}()
+
+	// The batch of two runs once both are in, the update first.
+	waitHeldByWriter(t)
+	store.DeleteNode(1)
+
+	require.ErrorIs(t, <-errs, ErrNodeNotFound)
+}
+
+// TestNodeStoreClaimRemovedInBatch: a delete's claim that another delete's
+// removal follows in the same batch is ErrNodeNotFound, never a node that
+// is not there with no error.
+func TestNodeStoreClaimRemovedInBatch(t *testing.T) {
+	a := createTestNode(1, 1, "alice", "a")
+	store := NewNodeStore(types.Nodes{&a}, allowAllPeersFunc, 2, time.Hour)
+
+	store.Start()
+	defer store.Stop()
+
+	errs := make(chan error, 1)
+
+	go func() {
+		nv, err := store.BeginDeleteIf(1, "")
+		if err == nil && !nv.Valid() {
+			err = errors.New("no error and no node") //nolint:err113 // the fault itself
+		}
+
+		errs <- err
+	}()
+
+	// The batch of two runs once both are in, the claim first.
+	waitHeldByWriter(t)
+	store.DeleteNode(1)
+
+	// A claim after the removal is held in TestNodeStoreGuardedWrites.
+	require.ErrorIs(t, <-errs, ErrNodeNotFound)
+}
+
+// waitHeldByWriter waits until a guarded write is queued in the writer's
+// batch, waiting for its result.
+func waitHeldByWriter(t *testing.T) {
+	t.Helper()
+
+	buf := make([]byte, 1<<20)
+
+	require.Eventually(t, func() bool {
+		for g := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(g, "[chan receive") && strings.Contains(g, "(*NodeStore).writeIf(") {
+				return true
+			}
+		}
+
+		return false
+	}, 5*time.Second, time.Millisecond)
+}
+
+func TestWriteIfLabel(t *testing.T) {
+	assert.Equal(t, "update", writeIfLabel(work{op: updateIf}), "an unguarded write keeps its label")
+	assert.Equal(t, "update_if", writeIfLabel(work{op: updateIf, revision: "r"}))
+	assert.Equal(t, "delete_if", writeIfLabel(work{op: beginDelIf}))
+	assert.Equal(t, "delete_cancel", writeIfLabel(work{op: cancelDel}), "a failed delete counts once under delete_if")
+}
+
+// TestSnapshotReadsOneMoment: a snapshot keeps its nodes and primaries
+// while later writes publish new ones, and lists its nodes in ID order.
+func TestSnapshotReadsOneMoment(t *testing.T) {
+	route := netip.MustParsePrefix("10.0.0.0/8")
+
+	nodes := make(types.Nodes, 0, 3)
+
+	for _, id := range []types.NodeID{3, 1, 2} {
+		n := createTestNode(id, 1, "alice", "n"+id.String())
+		n.Hostinfo = &tailcfg.Hostinfo{RoutableIPs: []netip.Prefix{route}}
+		n.ApprovedRoutes = []netip.Prefix{route}
+		n.IsOnline = new(true)
+		nodes = append(nodes, &n)
+	}
+
+	store := NewNodeStore(nodes, allowAllPeersFunc, TestBatchSize, TestBatchTimeout)
+
+	store.Start()
+	defer store.Stop()
+
+	idx := store.Index()
+	snap := idx.Snapshot
+
+	ids := func(nvs []types.NodeView) []types.NodeID {
+		out := make([]types.NodeID, 0, len(nvs))
+		for _, nv := range nvs {
+			out = append(out, nv.ID())
+		}
+
+		return out
+	}
+
+	require.Equal(t, []types.NodeID{1, 2, 3}, ids(idx.NodesAfter(0)))
+	require.Equal(t, []types.NodeID{2, 3}, ids(idx.NodesAfter(1)))
+	require.Empty(t, idx.NodesAfter(3))
+	require.Same(t, idx, store.Index(), "one snapshot, one index")
+
+	primary, ok := store.PrimaryRouteFor(route)
+	require.True(t, ok)
+	require.Equal(t, []netip.Prefix{route}, snap.PrimaryRoutesForNode(primary))
+
+	store.UpdateNode(primary, func(n *types.Node) { n.IsOnline = new(false) })
+	store.UpdateNode(1, func(n *types.Node) { n.GivenName = "renamed" })
+
+	require.NotEqual(t, primary, func() types.NodeID { id, _ := store.PrimaryRouteFor(route); return id }(), "the primary moved")
+	require.Equal(t, []netip.Prefix{route}, snap.PrimaryRoutesForNode(primary), "the old snapshot keeps its primary")
+
+	old, ok := snap.Node(1)
+	require.True(t, ok)
+	require.Equal(t, "n1", old.GivenName())
+
+	require.NotSame(t, idx, store.Index(), "a new snapshot, a new index")
+	require.Equal(t, "n1", idx.NodesAfter(0)[0].GivenName(), "the old index keeps its moment")
+
+	store.UpdateNode(2, func(n *types.Node) { n.Tags = []string{"tag:b", "tag:a"} })
+	store.UpdateNode(3, func(n *types.Node) { n.Tags = []string{"tag:a"} })
+
+	idx = store.Index()
+	require.Equal(t, []string{"tag:a", "tag:b"}, idx.Tags())
+	require.Equal(t, []types.NodeID{2, 3}, ids(idx.NodesWithTag("tag:a")))
+}
+
+// TestIndexDoesNotPinOldSnapshot: once a list's snapshot is replaced and
+// nobody reads it, it and its index can be collected; the store keeps no
+// index of a snapshot that is not current.
+func TestIndexDoesNotPinOldSnapshot(t *testing.T) {
+	a := createTestNode(1, 1, "alice", "a")
+	store := NewNodeStore(types.Nodes{&a}, allowAllPeersFunc, TestBatchSize, TestBatchTimeout)
+
+	store.Start()
+	defer store.Stop()
+
+	old := weak.Make(store.Index().Snapshot)
+
+	store.UpdateNode(1, func(n *types.Node) { n.GivenName = "renamed" })
+
+	require.Eventually(t, func() bool {
+		runtime.GC()
+
+		return old.Value() == nil
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func BenchmarkNamedPeers(b *testing.B) {
+	for _, count := range []types.NodeID{1200, 12000, 14000} {
+		b.Run(strconv.FormatUint(uint64(count), 10), func(b *testing.B) {
+			store := &NodeStore{}
+			snapshot := &Snapshot{
+				nodeViewsByID: make(map[types.NodeID]types.NodeView),
+				peersByNode:   map[types.NodeID][]types.NodeID{1: {}},
+			}
+
+			for i := types.NodeID(2); i <= count; i++ {
+				id := i
+				node := &types.Node{ID: id}
+				snapshot.nodeViewsByID[id] = node.View()
+				snapshot.peersByNode[1] = append(snapshot.peersByNode[1], id)
+			}
+
+			store.data.Store(snapshot)
+			state := &State{nodeStore: store}
+
+			b.ReportAllocs()
+
+			for b.Loop() {
+				_ = state.ListPeers(1, count)
+			}
+		})
+	}
+}
+
+func TestListPeersAmongSnapshotVisibility(t *testing.T) {
+	store := &NodeStore{}
+	a, b, hidden := &types.Node{ID: 2}, &types.Node{ID: 3}, &types.Node{ID: 4}
+	snapshot := &Snapshot{
+		nodeViewsByID: map[types.NodeID]types.NodeView{
+			2: a.View(),
+			3: b.View(),
+			4: hidden.View(),
+		},
+		peersByNode: map[types.NodeID][]types.NodeID{1: {3, 2}},
+	}
+	store.data.Store(snapshot)
+	peers := store.ListPeersAmong(1, []types.NodeID{1, 2, 2, 3, 4, 999})
+	require.Equal(t, 2, peers.Len())
+	require.Equal(t, types.NodeID(3), peers.At(0).ID())
+	require.Equal(t, types.NodeID(2), peers.At(1).ID())
+
+	replacement := &Snapshot{
+		nodeViewsByID: snapshot.nodeViewsByID,
+		peersByNode:   map[types.NodeID][]types.NodeID{1: {3}},
+	}
+	store.data.Store(replacement)
+	require.Zero(t, store.ListPeersAmong(1, []types.NodeID{2, 4}).Len())
+	require.Equal(t, 2, peers.Len(), "previous views remain immutable")
 }

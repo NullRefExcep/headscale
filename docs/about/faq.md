@@ -153,8 +153,8 @@ Headscale checks if the policy is valid during startup and refuses to start if i
 indicates which part of the policy is invalid. Follow these steps to fix your policy:
 
 - Dump the policy to a file: `headscale policy get --bypass-server-and-access-database-directly > policy.json`
-- Edit and fixup `policy.json`. Use the command `headscale policy check --file policy.json` to validate the policy.
-- Load the modified policy: `headscale policy set --bypass-server-and-access-database-directly --file policy.json`
+- Edit and fixup `policy.json`. Use the command `headscale check policy policy.json` to validate the policy.
+- Load the modified policy: `headscale policy set policy.json --bypass-server-and-access-database-directly`
 - Start Headscale as usual.
 
 !!! warning "Full server configuration required"
@@ -165,8 +165,9 @@ indicates which part of the policy is invalid. Follow these steps to fix your po
 
 ## How can I migrate back to the recommended IP prefixes?
 
-Tailscale only supports the IP prefixes `100.64.0.0/10` and `fd7a:115c:a1e0::/48` or smaller subnets thereof. The
-following steps can be used to migrate from unsupported IP prefixes back to the supported and recommended ones.
+Tailscale only supports the IP prefixes `100.64.0.0/10` and `fd7a:115c:a1e0::/48` or smaller subnets thereof. Headscale
+refuses any other prefix, and refuses to start while a node holds an address outside them. The following steps can be used
+to migrate from unsupported IP prefixes back to the supported and recommended ones.
 
 !!! warning "Backup and test in a demo environment required"
 

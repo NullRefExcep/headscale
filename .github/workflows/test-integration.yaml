@@ -2,13 +2,25 @@ name: integration
 # To debug locally on a branch, and when needing secrets
 # change this to include `push` so the build is ran on
 # the main repository.
-on: [pull_request]
+on:
+  pull_request:
+  # A branch with no open pull request is otherwise never tested, and a
+  # Tailscale change can break it all the same. integration-nightly.yml
+  # dispatches this on main and on each supported release branch.
+  workflow_dispatch:
+    inputs:
+      report:
+        description: "Track the result in the branch's issue"
+        type: boolean
+        default: false
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 defaults:
   run:
     shell: nix develop --fallback --command bash -e {0}
+permissions:
+  contents: read
 jobs:
   # build: Builds binaries and Docker images once, uploads as artifacts for reuse.
   # build-postgres: Pulls postgres image separately to avoid Docker Hub rate limits.
@@ -22,29 +34,37 @@ jobs:
     outputs:
       files-changed: ${{ steps.changed-files.outputs.files }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
       - name: Get changed files
-        id: changed-files
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v4.0.3
         with:
           filters: |
             files:
               - '*.nix'
               - 'go.*'
               - '**/*.go'
-              - 'flake.lock'
+              - '.tack/**'
               - 'flakehashes.json'
               - 'integration/**'
-              - 'config-example.yaml'
               - 'Makefile'
               - '.github/workflows/test-integration.yaml'
               - '.github/workflows/integration-test-template.yml'
               - 'Dockerfile.*'
-      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # main
+      # A dispatch has no diff to filter and exists to run everything.
+      - name: Decide whether to run
+        id: changed-files
+        shell: bash
+        env:
+          FILES: ${{ github.event_name != 'pull_request' || steps.filter.outputs.files }}
+        run: echo "files=$FILES" >> "$GITHUB_OUTPUT"
+      - uses: NixOS/nix-installer-action@v1.0.0
         if: steps.changed-files.outputs.files == 'true'
-      - uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+      - uses: Mic92/hestia@v3.1.0
         if: steps.changed-files.outputs.files == 'true'
       - name: Build binaries
         if: steps.changed-files.outputs.files == 'true'
@@ -56,14 +76,14 @@ jobs:
           CGO_ENABLED=0 GOOS=linux go test -c ./integration -o integration.test
       - name: Upload hi binary
         if: steps.changed-files.outputs.files == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: hi-binary
           path: hi
           retention-days: 10
       - name: Upload integration test binary
         if: steps.changed-files.outputs.files == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: integration-test-binary
           path: integration.test
@@ -84,7 +104,7 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_CI_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_CI_TOKEN }}
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@v4.8.0
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ env.DOCKERHUB_TOKEN }}
@@ -106,14 +126,14 @@ jobs:
           docker save tailscale-head:${{ github.sha }} | gzip > tailscale-head-image.tar.gz
       - name: Upload headscale image
         if: steps.changed-files.outputs.files == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: headscale-image
           path: headscale-image.tar.gz
           retention-days: 10
       - name: Upload tailscale HEAD image
         if: steps.changed-files.outputs.files == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: tailscale-head-image
           path: tailscale-head-image.tar.gz
@@ -135,7 +155,7 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_CI_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_CI_TOKEN }}
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@v4.8.0
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ env.DOCKERHUB_TOKEN }}
@@ -146,7 +166,7 @@ jobs:
           docker tag postgres:latest postgres:${{ github.sha }}
           docker save postgres:${{ github.sha }} | gzip > postgres-image.tar.gz
       - name: Upload postgres image
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: postgres-image
           path: postgres-image.tar.gz
@@ -156,9 +176,11 @@ jobs:
     needs: build
     if: needs.build.outputs.files-changed == 'true'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6 # main
-      - uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: NixOS/nix-installer-action@v1.0.0
+      - uses: Mic92/hestia@v3.1.0
       - name: Force overlay2 storage driver
         run: |
           sudo mkdir -p /etc/docker
@@ -170,7 +192,7 @@ jobs:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_CI_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_CI_TOKEN }}
         if: env.DOCKERHUB_USERNAME != ''
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@v4.8.0
         with:
           username: ${{ env.DOCKERHUB_USERNAME }}
           password: ${{ env.DOCKERHUB_TOKEN }}
@@ -181,6 +203,8 @@ jobs:
           echo "versions=${versions}" >> "$GITHUB_OUTPUT"
           echo "Pre-pulling: ${versions}"
       - name: Pull Tailscale images
+        env:
+          VERSIONS: ${{ steps.versions.outputs.versions }}
         run: |
           # Releases come from ghcr.io (anonymous, unmetered). The
           # "unstable" floating tag on ghcr.io has been stale since 2022,
@@ -188,7 +212,7 @@ jobs:
           # out one process per tag and returns non-zero if any pull
           # fails.
           refs=""
-          for v in ${{ steps.versions.outputs.versions }}; do
+          for v in ${VERSIONS}; do
             if [ "${v}" = "unstable" ]; then
               refs="${refs} tailscale/tailscale:${v}"
             else
@@ -205,7 +229,7 @@ jobs:
           docker save ${REFS} | gzip > tailscale-released-images.tar.gz
           ls -lh tailscale-released-images.tar.gz
       - name: Upload Tailscale released images
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: tailscale-released-images
           path: tailscale-released-images.tar.gz
@@ -244,7 +268,7 @@ jobs:
           - TestCLIWithConfigAuthenticationBypass
           - TestAuthKeyLogoutAndReloginSameUser
           - TestAuthKeyLogoutAndReloginNewUser
-          - TestAuthKeyLogoutAndReloginSameUserExpiredKey
+          - TestAuthKeyLogoutAndReloginSameUserRevokedKey
           - TestAuthKeyDeleteKey
           - TestAuthKeyLogoutAndReloginRoutesPreserved
           - TestOIDCAuthenticationPingAll
@@ -262,6 +286,9 @@ jobs:
           - TestAuthWebFlowLogoutAndReloginSameUser
           - TestAuthWebFlowReloginExpiredNode
           - TestAuthWebFlowLogoutAndReloginNewUser
+          - TestAuthWebFlowPageCommand
+          - TestTailscaleCert
+          - TestTLSCertificateReload
           - TestApiKeyCommand
           - TestApiKeyCommandValidation
           - TestAuthCommandValidation
@@ -274,13 +301,14 @@ jobs:
           - TestNodeCommandValidation
           - TestNodeTagCommand
           - TestNodeRouteCommands
-          - TestNodeBackfillIPsCommand
+          - TestNodeUpdateClientCommand
           - TestOAuthClientCommand
           - TestOAuthClientCommandValidation
-          - TestPolicyCheckCommand
           - TestSSHTestsRejectFailingPolicy
           - TestPolicyCommand
           - TestPolicyBrokenConfigCommand
+          - TestPolicyFileModeCommand
+          - TestPolicyBypassCommand
           - TestPreAuthKeyCommand
           - TestPreAuthKeyCommandWithoutExpiry
           - TestPreAuthKeyCommandReusableEphemeral
@@ -291,17 +319,19 @@ jobs:
           - TestUserCreateCommand
           - TestUserCommandValidation
           - TestDERPVerifyEndpoint
+          - TestDeviceApprovalAuthKey
+          - TestDeviceApprovalOIDC
           - TestResolveMagicDNS
           - TestResolveMagicDNSExtraRecordsPath
           - TestDERPServerScenario
           - TestDERPServerWebsocketScenario
-          - TestIPPoolAllocation
           - TestPingAllByIP
           - TestPingAllByIPPublicDERP
           - TestEphemeral
           - TestEphemeralInAlternateTimezone
           - TestEphemeral2006DeletedTooQuickly
           - TestPingAllByHostname
+          - TestCurlMixedCapVer
           - TestTaildrop
           - TestUpdateHostnameFromClient
           - TestHostinfoChangeReachesPeersOnlyWhenPeerVisible
@@ -312,6 +342,8 @@ jobs:
           - TestPingAllByIPManyUpDown
           - TestNodeDeletionEndsLongPoll
           - Test2118DeletingOnlineNodePanics
+          - TestIPPoolAllocation
+          - TestManualNodeIPReassignment
           - TestGrantCapRelay
           - TestGrantCapDrive
           - TestK8sOperator
@@ -336,6 +368,7 @@ jobs:
           - TestHASubnetRouterFailoverDockerDisconnect
           - TestHeadscale
           - TestTailscaleNodesJoiningHeadcale
+          - TestLoginDiagnosticsHideAuthID
           - TestSSHOneUserToAll
           - TestSSHMultipleUsersAllToAll
           - TestSSHNoSSHConfigured
@@ -350,6 +383,7 @@ jobs:
           - TestSSHCheckModeAutoApprove
           - TestSSHCheckModeSessionLossReDelegates
           - TestSSHCheckModeNegativeCLI
+          - TestSSHCheckPageCommand
           - TestSSHLocalpart
           - TestTagsAuthKeyWithTagRequestDifferentTag
           - TestTagsAuthKeyWithTagNoAdvertiseFlag
@@ -358,8 +392,9 @@ jobs:
           - TestTagsAuthKeyWithTagAdminOverrideReauthPreserves
           - TestTagsReauthDifferentKeyRetagsNode
           - TestTagsReauthDifferentKeyRemovesTag
+          - TestTagsRestartWithAnotherSpentKeyStaysOnline
           - TestTagsAuthKeyWithTagCLICannotModifyAdminTags
-          - TestTagsAuthKeyWithoutTagCannotRequestTags
+          - TestTagsAuthKeyWithoutTagCanRequestOwnedTag
           - TestTagsAuthKeyWithoutTagRegisterNoTags
           - TestTagsAuthKeyWithoutTagCannotAddViaCLI
           - TestTagsAuthKeyWithoutTagCLINoOpAfterAdminWithReset
@@ -384,7 +419,7 @@ jobs:
           - TestTagsUserLoginReauthWithEmptyTagsRemovesAllTags
           - TestTagsAuthKeyWithoutUserInheritsTags
           - TestTagsAuthKeyWithoutUserRejectsAdvertisedTags
-          - TestTagsAuthKeyConvertToUserViaCLIRegister
+          - TestTagsAuthKeyWithoutUserCLIRegisterAddsUserDevice
           - TestTaggedNodeLogoutReloginSingleUseKeyOnline
           - TestTaggedNodeLogoutReloginReusableKeyOnline
           - TestTagsOIDCReauthAddOwnedTag
@@ -392,8 +427,12 @@ jobs:
           - TestTS2021WebSocketGET
           - TestTS2021WASMClientUnderNode
           - TestTailscaleRustAxum
-    uses: ./.github/workflows/integration-test-template.yml
-    secrets: inherit
+    uses: $/.github/workflows/integration-test-template.yml
+    secrets:
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      DOCKERHUB_CI_USERNAME: ${{ secrets.DOCKERHUB_CI_USERNAME }}
+      DOCKERHUB_CI_TOKEN: ${{ secrets.DOCKERHUB_CI_TOKEN }}
     with:
       test: ${{ matrix.test }}
       postgres_flag: "--postgres=0"
@@ -410,9 +449,70 @@ jobs:
           - TestEphemeral2006DeletedTooQuickly
           - TestPingAllByIPManyUpDown
           - TestSubnetRouterMultiNetwork
-    uses: ./.github/workflows/integration-test-template.yml
-    secrets: inherit
+    uses: $/.github/workflows/integration-test-template.yml
+    secrets:
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      DOCKERHUB_CI_USERNAME: ${{ secrets.DOCKERHUB_CI_USERNAME }}
+      DOCKERHUB_CI_TOKEN: ${{ secrets.DOCKERHUB_CI_TOKEN }}
     with:
       test: ${{ matrix.test }}
       postgres_flag: "--postgres=1"
       database_name: "postgres"
+  report:
+    needs: [build, build-postgres, build-tailscale-released, sqlite, postgres]
+    if: ${{ !cancelled() && inputs.report }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      # One issue per branch, ever: a failure opens it or reopens it and
+      # rewrites its body, a pass closes it. Only an issue this workflow's bot
+      # opened and marked is ever touched.
+      - name: Update the branch's tracking issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BRANCH: ${{ github.ref_name }}
+          FAILED: ${{ contains(needs.*.result, 'failure') }}
+        run: |
+          export MARKER="<!-- headscale-nightly-integration $BRANCH -->"
+          title="Nightly integration is failing on $BRANCH"
+          found=$(gh issue list --state all --limit 100 \
+            --search "author:app/github-actions \"Nightly integration is failing\" in:title" \
+            --json number,state,body \
+            --jq '[.[] | select(.body | startswith(env.MARKER))][0] | select(. != null) | "\(.number) \(.state)"')
+          read -r number state <<<"$found" || true
+
+          if [ "$FAILED" != "true" ]; then
+            if [ "$state" = "OPEN" ]; then
+              gh issue close "$number" --comment "Passing again: $RUN_URL"
+            fi
+            exit 0
+          fi
+
+          howto=$(cat <<'EOF'
+          The integration suite runs nightly on main and on the latest stable
+          release branch, against Tailscale `head` and `unstable` as well as
+          the released clients, so a client change that breaks Headscale shows
+          up before it is released. If the failing jobs involve `head` or
+          `unstable`, check what changed in Tailscale. If main already has the
+          fix and this is a release branch, backport it. This issue closes
+          itself when the suite passes and reopens on the next failure.
+          EOF
+          )
+          body="$MARKER
+          The nightly integration run failed on \`$BRANCH\` on $(date -u +%F) at $GITHUB_SHA: $RUN_URL
+
+          $howto"
+          if [ -z "$number" ]; then
+            gh issue create --title "$title" --body "$body"
+            exit 0
+          fi
+          gh issue edit "$number" --body "$body"
+          if [ "$state" = "CLOSED" ]; then
+            gh issue reopen "$number"
+          fi

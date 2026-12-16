@@ -1,6 +1,7 @@
 package state
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,8 +14,11 @@ import (
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/util"
+	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/rs/zerolog/log"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
@@ -31,6 +35,12 @@ const fallbackGivenName = "node"
 var (
 	ErrGivenNameTaken   = errors.New("given name already in use by another node")
 	ErrGivenNameInvalid = errors.New("given name is not a valid DNS label")
+	// ErrNodeRevisionChanged refuses a write whose revision is no longer
+	// the node's: someone changed the node since it was read.
+	ErrNodeRevisionChanged = errors.New("node changed since its revision was read")
+	// ErrNodeStoreStopped is a guarded write that the stopped store did not
+	// take.
+	ErrNodeStoreStopped = errors.New("node store is stopped")
 )
 
 const (
@@ -39,6 +49,10 @@ const (
 	rebuildPeerMaps = 4
 	setName         = 5
 	updateMulti     = 6
+	updateIf        = 7
+	beginDelIf      = 8
+	cancelDel       = 9
+	delMulti        = 10
 )
 
 const prometheusNamespace = "headscale"
@@ -114,6 +128,9 @@ type NodeStore struct {
 
 	peersFunc  PeersFunc
 	writeQueue chan work
+	// reservedLabel reports labels held outside the NodeStore; nil reserves
+	// none. Set before Start: the writer reads it without a lock.
+	reservedLabel func(string) bool
 
 	// stopped is closed once by Stop to signal the writer goroutine to exit
 	// and to let in-flight writes return cleanly instead of panicking with
@@ -123,13 +140,16 @@ type NodeStore struct {
 
 	batchSize    int
 	batchTimeout time.Duration
+	// batches counts applied batches: the writes a caller waited a tick for.
+	batches atomic.Uint64
+
+	// deleting holds the nodes a guarded delete has claimed while their
+	// rows are deleted; only the writer goroutine touches it.
+	deleting map[types.NodeID]struct{}
 }
 
 func NewNodeStore(allNodes types.Nodes, peersFunc PeersFunc, batchSize int, batchTimeout time.Duration) *NodeStore {
-	nodes := make(map[types.NodeID]types.Node, len(allNodes))
-	for _, n := range allNodes {
-		nodes[n.ID] = *n
-	}
+	nodes := uniqueGivenNames(allNodes)
 
 	snap := snapshotFromNodes(nodes, peersFunc, nil, false, false)
 
@@ -138,13 +158,55 @@ func NewNodeStore(allNodes types.Nodes, peersFunc PeersFunc, batchSize int, batc
 		batchSize:    batchSize,
 		batchTimeout: batchTimeout,
 		stopped:      make(chan struct{}),
+		deleting:     map[types.NodeID]struct{}{},
 	}
-	store.data.Store(&snap)
+	store.data.Store(snap)
 
 	// Initialize node count gauge
 	nodeStoreNodesCount.Set(float64(len(nodes)))
 
 	return store
+}
+
+// uniqueGivenNames bumps duplicate names as nodes load; the lowest ID keeps a
+// shared name. Nothing is written back, and extra record names are not checked.
+func uniqueGivenNames(allNodes types.Nodes) map[types.NodeID]types.Node {
+	ordered := slices.SortedFunc(slices.Values(allNodes), func(a, b *types.Node) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	nodes := make(map[types.NodeID]types.Node, len(allNodes))
+	taken := make(map[string]bool, len(allNodes))
+
+	var duplicates types.Nodes
+
+	// Keep distinct stored labels before bumping duplicates so a label with
+	// a suffix already has its holder when the duplicate chooses a new name.
+	for _, n := range ordered {
+		name := strings.ToLower(n.GivenName)
+		if name != "" && taken[name] {
+			duplicates = append(duplicates, n)
+			continue
+		}
+
+		nodes[n.ID] = *n
+
+		if name != "" {
+			taken[name] = true
+		}
+	}
+
+	for _, duplicate := range duplicates {
+		n := *duplicate
+		n.GivenName = resolveGivenName(nodes, n.ID, n.GivenName, nil)
+		nodes[n.ID] = n
+		log.Warn().
+			Uint64(zf.NodeID, n.ID.Uint64()).
+			Str(zf.OldGivenName, duplicate.GivenName).
+			Str(zf.NewGivenName, n.GivenName).
+			Msg("renaming duplicate node name in memory")
+	}
+
+	return nodes
 }
 
 // Snapshot is the representation of the current state of the [NodeStore].
@@ -169,10 +231,14 @@ type Snapshot struct {
 	allNodes    []types.NodeView
 
 	// routes maps each prefix to its current primary advertiser. The
-	// previous assignment is carried over when still valid so the
-	// primary does not flap on every unrelated batch.
+	// next election reads it to keep a prefix where it was while no
+	// router is available.
 	routes         map[netip.Prefix]types.NodeID
 	isPrimaryRoute map[types.NodeID]bool
+
+	// index is built by the first list of this snapshot; see
+	// [NodeStore.Index]. It lives and dies with the snapshot.
+	index atomic.Pointer[SnapshotIndex]
 }
 
 // PeersFunc is a function that takes a list of nodes and returns a map
@@ -183,10 +249,12 @@ type PeersFunc func(nodes []types.NodeView) map[types.NodeID][]types.NodeID
 
 // work represents a single operation to be performed on the [NodeStore].
 type work struct {
-	op         int
-	nodeID     types.NodeID
-	node       types.Node
-	result     chan struct{}
+	op     int
+	nodeID types.NodeID
+	node   types.Node
+	result chan struct{}
+	// For del: receives the node's peers in the snapshot the delete replaces.
+	peers      *[]types.NodeID
 	nodeResult chan types.NodeView
 	// For rebuildPeerMaps operation
 	rebuildResult chan struct{}
@@ -201,19 +269,40 @@ type work struct {
 	// pre, when non-nil, receives each updated node as it was before its
 	// update function ran.
 	pre map[types.NodeID]types.NodeView
+	// For delMulti: the nodes removed, and receives each one's peers in the
+	// snapshot the delete replaces. Its multiUpdates run on the nodes that
+	// stay.
+	nodeIDs  []types.NodeID
+	delPeers map[types.NodeID][]types.NodeID
+	// For updateIf and beginDelIf: the revision the node must still have;
+	// "" guards nothing.
+	revision string
+	// For updateIf: refuses the write when it returns an error, else its
+	// changes to the copy it is given are stored. For beginDelIf, when set,
+	// refuses the claim.
+	check func(*types.Node) error
+	// For updateIf: a name the check sets is bumped when taken, as a
+	// registration's is, rather than refused.
+	bumpName bool
 }
 
 // updateChanges reports whether an in-place update moved a peer-visibility
 // input (which also re-elects routes) or only a route-election input.
 // Peer visibility depends on what the policy reads; election additionally
-// depends on online and health state, treating unknown online as offline.
+// depends on online, expiry and health state, treating unknown online as
+// offline. Fields are compared, not [servesRoutes]: an expiry that passed
+// before the write reads the same on both sides.
 func updateChanges(pre, post *types.Node) (bool, bool) {
 	preView, postView := pre.View(), post.View()
-	if postView.HasPolicyChange(preView) || postView.HasNetworkChanges(preView) {
+	if postView.HasPolicyChange(preView) {
 		return true, true
 	}
 
-	return false, pre.Online() != post.Online() || pre.Unhealthy != post.Unhealthy
+	return false, pre.Online() != post.Online() ||
+		pre.KeyExpiryDisabled != post.KeyExpiryDisabled ||
+		!preView.Expiry().GetOr(time.Time{}).Equal(postView.Expiry().GetOr(time.Time{})) ||
+		pre.Unhealthy != post.Unhealthy ||
+		!pre.SessionStart.Equal(post.SessionStart)
 }
 
 // PutNode adds or updates a node in the store.
@@ -254,6 +343,8 @@ func (s *NodeStore) PutNode(n types.Node) types.NodeView {
 }
 
 // UpdateNodeFunc is a function type that takes a pointer to a [types.Node] and modifies it.
+// Referenced data, including Hostinfo and slices, is shared with published
+// snapshots. Replace it instead of mutating it in place.
 type UpdateNodeFunc func(n *types.Node)
 
 // UpdateNode applies a function to modify a specific node in the
@@ -345,16 +436,20 @@ func (s *NodeStore) updateNodes(
 	nodeStoreOperations.WithLabelValues("update_multi").Inc()
 }
 
-// DeleteNode removes a node from the store by its ID.
+// DeleteNode removes a node from the store by its ID and returns its peers
+// in the last snapshot that held it: every node that may have been sent it.
 // This is a blocking operation that waits for the write to complete.
-func (s *NodeStore) DeleteNode(id types.NodeID) {
+func (s *NodeStore) DeleteNode(id types.NodeID) []types.NodeID {
 	timer := prometheus.NewTimer(nodeStoreOperationDuration.WithLabelValues("delete"))
 	defer timer.ObserveDuration()
+
+	var peers []types.NodeID
 
 	work := work{
 		op:     del,
 		nodeID: id,
 		result: make(chan struct{}),
+		peers:  &peers,
 	}
 
 	nodeStoreQueueDepth.Inc()
@@ -364,13 +459,49 @@ func (s *NodeStore) DeleteNode(id types.NodeID) {
 	case <-s.stopped:
 		nodeStoreQueueDepth.Dec()
 
-		return
+		return nil
 	}
 
 	<-work.result
 	nodeStoreQueueDepth.Dec()
 
 	nodeStoreOperations.WithLabelValues("delete").Inc()
+
+	return peers
+}
+
+// DeleteNodes removes the nodes ids and runs updates on nodes that stay, in
+// one snapshot, and returns the peers each removed node had in the snapshot
+// it replaces. One write however many nodes: each write waits for the
+// writer's batch.
+func (s *NodeStore) DeleteNodes(ids []types.NodeID, updates map[types.NodeID]UpdateNodeFunc) map[types.NodeID][]types.NodeID {
+	timer := prometheus.NewTimer(nodeStoreOperationDuration.WithLabelValues("delete_multi"))
+	defer timer.ObserveDuration()
+
+	w := work{
+		op:           delMulti,
+		nodeIDs:      ids,
+		delPeers:     make(map[types.NodeID][]types.NodeID, len(ids)),
+		multiUpdates: updates,
+		result:       make(chan struct{}),
+	}
+
+	nodeStoreQueueDepth.Inc()
+
+	select {
+	case s.writeQueue <- w:
+	case <-s.stopped:
+		nodeStoreQueueDepth.Dec()
+
+		return nil
+	}
+
+	<-w.result
+	nodeStoreQueueDepth.Dec()
+
+	nodeStoreOperations.WithLabelValues("delete_multi").Inc()
+
+	return w.delPeers
 }
 
 // SetGivenName sets [types.Node.GivenName] on the node identified by id,
@@ -420,7 +551,116 @@ func (s *NodeStore) SetGivenName(id types.NodeID, name string) (types.NodeView, 
 		return types.NodeView{}, err
 	}
 
-	return <-w.nodeResult, nil
+	// The view is the node at the end of the batch: a delete later in the
+	// batch, after this write or claim was applied, removed it.
+	nv := <-w.nodeResult
+	if !nv.Valid() && w.op != cancelDel {
+		return types.NodeView{}, ErrNodeNotFound
+	}
+
+	return nv, nil
+}
+
+// UpdateNodeIf runs update on the node inside the writer and stores the
+// result, or writes nothing when update returns an error, which it returns.
+// No other write can come between what update reads and what it stores.
+// When revision is not "", the node must still have it, or the write is
+// [ErrNodeRevisionChanged] and update does not run. A name that update
+// changes is refused with [ErrGivenNameTaken] when another node holds it,
+// unless bumpName, which bumps it as a registration does.
+//
+// Returns [ErrNodeNotFound] when no node has id, a delete has claimed it, or
+// a delete later in the same batch removed it.
+func (s *NodeStore) UpdateNodeIf(
+	id types.NodeID,
+	revision string,
+	bumpName bool,
+	update func(*types.Node) error,
+) (types.NodeView, error) {
+	return s.writeIf(work{op: updateIf, nodeID: id, revision: revision, check: update, bumpName: bumpName})
+}
+
+// BeginDeleteIf claims the node for a delete when it still has revision
+// ("" guards nothing), and returns it. While claimed, every guarded or admin
+// write to it is [ErrNodeNotFound], so the check stays true while the row is
+// deleted; what the node reports about itself still lands. Finish with
+// [NodeStore.DeleteNode], or give it back with [NodeStore.CancelDelete].
+//
+// Returns [ErrNodeNotFound] when no node has id, it is claimed already, or a
+// delete later in the same batch removed it.
+func (s *NodeStore) BeginDeleteIf(id types.NodeID, revision string) (types.NodeView, error) {
+	return s.writeIf(work{op: beginDelIf, nodeID: id, revision: revision})
+}
+
+// BeginDeleteWhen is [NodeStore.BeginDeleteIf] guarded by check, which reads
+// the node as the writer holds it: an error it returns claims nothing and is
+// returned.
+func (s *NodeStore) BeginDeleteWhen(id types.NodeID, check func(*types.Node) error) (types.NodeView, error) {
+	return s.writeIf(work{op: beginDelIf, nodeID: id, check: check})
+}
+
+// CancelDelete gives back a node that [NodeStore.BeginDeleteIf] claimed,
+// unchanged.
+func (s *NodeStore) CancelDelete(id types.NodeID) {
+	_, _ = s.writeIf(work{op: cancelDel, nodeID: id})
+}
+
+// writeIfLabel is the operation label of w in the metrics. An unguarded
+// write keeps the label it had before guards existed, so dashboards keep
+// their series.
+func writeIfLabel(w work) string {
+	switch {
+	case w.op == cancelDel:
+		return "delete_cancel"
+	case w.op == beginDelIf:
+		return "delete_if"
+	case w.revision != "":
+		return "update_if"
+	default:
+		return "update"
+	}
+}
+
+// writeIf queues w, an updateIf, beginDelIf or cancelDel, and waits for its
+// result.
+func (s *NodeStore) writeIf(w work) (types.NodeView, error) {
+	label := writeIfLabel(w)
+
+	timer := prometheus.NewTimer(nodeStoreOperationDuration.WithLabelValues(label))
+	defer timer.ObserveDuration()
+
+	w.result = make(chan struct{})
+	w.nodeResult = make(chan types.NodeView, 1)
+	w.errResult = make(chan error, 1)
+
+	nodeStoreQueueDepth.Inc()
+
+	select {
+	case s.writeQueue <- w:
+	case <-s.stopped:
+		nodeStoreQueueDepth.Dec()
+
+		return types.NodeView{}, ErrNodeStoreStopped
+	}
+
+	<-w.result
+	nodeStoreQueueDepth.Dec()
+
+	nodeStoreOperations.WithLabelValues(label).Inc()
+
+	err := <-w.errResult
+	if err != nil {
+		return types.NodeView{}, err
+	}
+
+	// The view is the node at the end of the batch: a delete later in the
+	// batch, after this write or claim was applied, removed it.
+	nv := <-w.nodeResult
+	if !nv.Valid() && w.op != cancelDel {
+		return types.NodeView{}, ErrNodeNotFound
+	}
+
+	return nv, nil
 }
 
 // Start initializes the [NodeStore] and starts processing the write queue.
@@ -436,6 +676,15 @@ func (s *NodeStore) Stop() {
 	s.stopOnce.Do(func() {
 		close(s.stopped)
 	})
+}
+
+func (s *NodeStore) isStopped() bool {
+	select {
+	case <-s.stopped:
+		return true
+	default:
+		return false
+	}
 }
 
 // processWrite processes the write queue in batches.
@@ -489,9 +738,11 @@ func (s *NodeStore) applyBatch(batch []work) {
 	defer timer.ObserveDuration()
 
 	nodeStoreBatchSize.Observe(float64(len(batch)))
+	s.batches.Add(1)
 
+	prev := s.data.Load()
 	nodes := make(map[types.NodeID]types.Node)
-	maps.Copy(nodes, s.data.Load().nodesByID)
+	maps.Copy(nodes, prev.nodesByID)
 
 	// Track which work items need node results
 	nodeResultRequests := make(map[types.NodeID][]*work)
@@ -515,7 +766,7 @@ func (s *NodeStore) applyBatch(batch []work) {
 		switch w.op {
 		case put:
 			n := w.node
-			n.GivenName = resolveGivenName(nodes, n.ID, n.GivenName)
+			n.GivenName = resolveGivenName(nodes, n.ID, n.GivenName, s.reservedLabel)
 
 			nodes[w.nodeID] = n
 			if w.nodeResult != nil {
@@ -525,32 +776,26 @@ func (s *NodeStore) applyBatch(batch []work) {
 			relationChanged = true
 			electionChanged = true
 		case updateMulti:
-			for id, fn := range w.multiUpdates {
-				n, exists := nodes[id]
-				if !exists {
-					continue
-				}
+			s.applyUpdates(w, nodes, &relationChanged, &electionChanged)
+		case delMulti:
+			for _, id := range w.nodeIDs {
+				delete(nodes, id)
+				delete(s.deleting, id)
 
-				oldGivenName := n.GivenName
-				pre := n.Clone()
-				fn(&n)
-
-				if n.GivenName != oldGivenName {
-					n.GivenName = resolveGivenName(nodes, n.ID, n.GivenName)
-				}
-
-				nodes[id] = n
-
-				if w.pre != nil {
-					w.pre[id] = pre.View()
-				}
-
-				relation, election := updateChanges(pre, &n)
-				relationChanged = relationChanged || relation
-				electionChanged = electionChanged || election
+				w.delPeers[id] = slices.Clone(prev.peersByNode[id])
 			}
+
+			relationChanged = true
+			electionChanged = true
+
+			s.applyUpdates(w, nodes, &relationChanged, &electionChanged)
 		case del:
 			delete(nodes, w.nodeID)
+			delete(s.deleting, w.nodeID)
+
+			if w.peers != nil {
+				*w.peers = slices.Clone(prev.peersByNode[w.nodeID])
+			}
 			// For delete operations, send an invalid NodeView if requested
 			if w.nodeResult != nil {
 				nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
@@ -560,7 +805,7 @@ func (s *NodeStore) applyBatch(batch []work) {
 			electionChanged = true
 		case setName:
 			n, exists := nodes[w.nodeID]
-			if !exists {
+			if _, claimed := s.deleting[w.nodeID]; !exists || claimed {
 				setErrResults[w] = ErrNodeNotFound
 				nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 
@@ -574,16 +819,7 @@ func (s *NodeStore) applyBatch(batch []work) {
 				continue
 			}
 
-			taken := false
-
-			for id, other := range nodes {
-				if id != w.nodeID && other.GivenName == w.name {
-					taken = true
-					break
-				}
-			}
-
-			if taken {
+			if resolveGivenName(nodes, w.nodeID, w.name, s.reservedLabel) != w.name {
 				setErrResults[w] = ErrGivenNameTaken
 				nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 
@@ -595,6 +831,10 @@ func (s *NodeStore) applyBatch(batch []work) {
 			nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
 			relationChanged = true
 			electionChanged = true
+		case updateIf, beginDelIf, cancelDel:
+			nodeResultRequests[w.nodeID] = append(nodeResultRequests[w.nodeID], w)
+
+			setErrResults[w] = s.applyGuarded(w, nodes, &relationChanged, &electionChanged)
 		case rebuildPeerMaps:
 			// rebuildPeerMaps doesn't modify nodes, it just forces the snapshot rebuild
 			// below to recalculate peer relationships using the current peersFunc
@@ -603,8 +843,6 @@ func (s *NodeStore) applyBatch(batch []work) {
 			electionChanged = true
 		}
 	}
-
-	prev := s.data.Load()
 
 	// A relation change recomputes adjacency; anything else reuses the
 	// previous peer IDs and re-elects routes only if an election input moved.
@@ -615,7 +853,7 @@ func (s *NodeStore) applyBatch(batch []work) {
 	}
 
 	newSnap := snapshotFromNodes(nodes, s.peersFunc, prev, !relationChanged, !electionChanged)
-	s.data.Store(&newSnap)
+	s.data.Store(newSnap)
 
 	// Update node count gauge
 	nodeStoreNodesCount.Set(float64(len(nodes)))
@@ -655,6 +893,105 @@ func (s *NodeStore) applyBatch(batch []work) {
 	}
 }
 
+// applyUpdates runs the multiUpdates of w on the nodes that exist, and
+// marks what they moved in relationChanged and electionChanged.
+func (s *NodeStore) applyUpdates(w *work, nodes map[types.NodeID]types.Node, relationChanged, electionChanged *bool) {
+	for id, fn := range w.multiUpdates {
+		n, exists := nodes[id]
+		if !exists {
+			continue
+		}
+
+		oldGivenName := n.GivenName
+		pre := n
+		fn(&n)
+
+		if n.GivenName != oldGivenName {
+			n.GivenName = resolveGivenName(
+				nodes, n.ID, n.GivenName, s.reservedLabel,
+			)
+		}
+
+		nodes[id] = n
+
+		if w.pre != nil {
+			w.pre[id] = pre.View()
+		}
+
+		relation, election := updateChanges(&pre, &n)
+		*relationChanged = *relationChanged || relation
+		*electionChanged = *electionChanged || election
+	}
+}
+
+// applyGuarded applies w, an updateIf, beginDelIf or cancelDel, to nodes in
+// the writer, and marks what it moved in relation and election; an error
+// writes nothing.
+func (s *NodeStore) applyGuarded(w *work, nodes map[types.NodeID]types.Node, relation, election *bool) error {
+	if w.op == cancelDel {
+		delete(s.deleting, w.nodeID)
+
+		return nil
+	}
+
+	n, exists := nodes[w.nodeID]
+	if _, claimed := s.deleting[w.nodeID]; !exists || claimed {
+		return ErrNodeNotFound
+	}
+
+	err := revisionIs(&n, w.revision)
+	if err != nil {
+		return err
+	}
+
+	if w.op == beginDelIf {
+		if w.check != nil {
+			err = w.check(&n)
+			if err != nil {
+				return err
+			}
+		}
+
+		s.deleting[w.nodeID] = struct{}{}
+
+		return nil
+	}
+
+	pre := n
+
+	err = w.check(&n)
+	if err != nil {
+		return err
+	}
+
+	if n.GivenName != pre.GivenName {
+		resolved := resolveGivenName(nodes, n.ID, n.GivenName, s.reservedLabel)
+		if resolved != n.GivenName && !w.bumpName {
+			return ErrGivenNameTaken
+		}
+
+		n.GivenName = resolved
+	}
+
+	nodes[w.nodeID] = n
+
+	moved, elect := updateChanges(&pre, &n)
+	*relation = *relation || moved
+	*election = *election || elect
+
+	return nil
+}
+
+// revisionIs refuses with [ErrNodeRevisionChanged] when n no longer has
+// revision; "" guards nothing.
+func revisionIs(n *types.Node, revision string) error {
+	if revision != "" && n.View().Revision() != revision {
+		return ErrNodeRevisionChanged
+	}
+
+	return nil
+}
+
 // resolveGivenName returns a unique DNS label for the node identified
 // by self, based on the caller-supplied base label. If base is empty
 // it falls back to [fallbackGivenName] ("node"). The label's own holder
@@ -662,10 +999,16 @@ func (s *NodeStore) applyBatch(batch []work) {
 // keeps the current label.
 //
 // On collision the label is bumped as base, base-1, base-2, …, first
-// unused wins. Must be called from the [NodeStore] writer goroutine
-// (inside [NodeStore.applyBatch]) so the nodes map reflects all earlier
-// ops in the batch and no other writer can interleave.
-func resolveGivenName(nodes map[types.NodeID]types.Node, self types.NodeID, base string) string {
+// unused wins; the base is cut so base-N stays a valid label, as Tailscale
+// does. Called before the [NodeStore] writer starts when loading nodes,
+// or from its writer goroutine (inside [NodeStore.applyBatch]) so the nodes map
+// reflects all earlier ops in the batch and no other writer can interleave.
+func resolveGivenName(
+	nodes map[types.NodeID]types.Node,
+	self types.NodeID,
+	base string,
+	reservedLabel func(string) bool,
+) string {
 	if base == "" {
 		base = fallbackGivenName
 	}
@@ -676,17 +1019,32 @@ func resolveGivenName(nodes map[types.NodeID]types.Node, self types.NodeID, base
 			continue
 		}
 
-		taken[n.GivenName] = struct{}{}
+		// DNS is case-insensitive: a legacy "Laptop" already holds "laptop".
+		taken[strings.ToLower(n.GivenName)] = struct{}{}
+	}
+
+	labelAvailable := func(candidate string) bool {
+		_, busy := taken[strings.ToLower(candidate)]
+
+		return !busy && (reservedLabel == nil || !reservedLabel(candidate))
 	}
 
 	candidate := base
 	for i := 1; ; i++ {
-		if _, busy := taken[candidate]; !busy {
+		if labelAvailable(candidate) {
 			return candidate
 		}
 
-		candidate = base + "-" + strconv.Itoa(i)
+		candidate = bumpedLabel(base, i)
 	}
+}
+
+// bumpedLabel is base with a -n suffix, base cut so the result stays a valid
+// label, as Tailscale does.
+func bumpedLabel(base string, n int) string {
+	suffix := "-" + strconv.Itoa(n)
+
+	return strings.TrimRight(base[:min(len(base), util.LabelHostnameLength-len(suffix))], "-") + suffix
 }
 
 // snapshotFromNodes builds a Snapshot from nodes. With reusePeers the
@@ -700,7 +1058,7 @@ func snapshotFromNodes(
 	peersFunc PeersFunc,
 	prev *Snapshot,
 	reusePeers, reuseRoutes bool,
-) Snapshot {
+) *Snapshot {
 	timer := prometheus.NewTimer(nodeStoreSnapshotBuildDuration)
 	defer timer.ObserveDuration()
 
@@ -721,8 +1079,8 @@ func snapshotFromNodes(
 	if reuseRoutes {
 		routes, isPrimaryRoute = prev.routes, prev.isPrimaryRoute
 	} else {
-		// Carrying the previous assignment forward lets a still-valid
-		// primary survive unrelated batches.
+		// The previous assignment keeps a prefix mapped while no router
+		// is available.
 		var prevRoutes map[netip.Prefix]types.NodeID
 		if prev != nil {
 			prevRoutes = prev.routes
@@ -742,7 +1100,7 @@ func snapshotFromNodes(
 		peersTimer.ObserveDuration()
 	}
 
-	newSnap := Snapshot{
+	newSnap := &Snapshot{
 		nodesByID:         nodes,
 		nodeViewsByID:     nodeViewsByID,
 		allNodes:          allNodes,
@@ -776,18 +1134,25 @@ func snapshotFromNodes(
 	return newSnap
 }
 
-// onlineAdvertisers maps each non-exit prefix to the IDs of online nodes
-// that approve it. Nodes are visited in the order of ids, so the per-prefix
+// servesRoutes reports whether n can carry its routes. Expiry is tested
+// apart from Online because an expired node keeps its control session.
+func servesRoutes(n *types.Node) bool {
+	return n.Approved && n.Online() && !n.IsExpired()
+}
+
+// advertisers maps each non-exit prefix to the IDs of nodes that approve it
+// and pass keep. Nodes are visited in the order of ids, so the per-prefix
 // slices preserve that order.
-func onlineAdvertisers(
+func advertisers(
 	nodes map[types.NodeID]types.Node,
 	ids []types.NodeID,
+	keep func(*types.Node) bool,
 ) map[netip.Prefix][]types.NodeID {
-	advertisers := make(map[netip.Prefix][]types.NodeID)
+	out := make(map[netip.Prefix][]types.NodeID)
 
 	for _, id := range ids {
 		n := nodes[id]
-		if n.IsOnline == nil || !*n.IsOnline {
+		if !keep(&n) {
 			continue
 		}
 
@@ -796,65 +1161,69 @@ func onlineAdvertisers(
 				continue
 			}
 
-			advertisers[p] = append(advertisers[p], id)
+			out[p] = append(out[p], id)
 		}
 	}
 
-	return advertisers
+	return out
 }
 
-// electPrimaryRoutes picks the primary advertiser for each non-exit
-// prefix. Inputs are restricted to online nodes that advertise the
-// prefix. The previous primary is preserved when it is still online
-// and healthy (anti-flap); otherwise the lowest-NodeID healthy
-// advertiser wins. When every advertiser is unhealthy the previous
-// primary is preserved only if still a candidate — falling back to
-// any other candidate would point peers at a node the prober has
-// already declared unreachable, so leaving the prefix unmapped is
-// preferred until a probe cycle finds one that responds.
+// electPrimaryRoutes picks the primary router for each non-exit prefix any
+// node approves. A router is available when it is online, unexpired and
+// healthy. The available router with the oldest control session wins, the
+// lower NodeID on a tie: a router that reconnects joins as a standby, and
+// one that keeps its session takes its routes back once available again.
+//
+// With no router available the prefix stays mapped, so peers keep the route
+// and use it once its router returns: the previous primary keeps it while it
+// still approves the prefix, else the lowest-NodeID approving router does.
+// That fallback never picks a router the prober declared unreachable; with
+// only such routers left the prefix is unmapped until a probe cycle finds one
+// that responds.
 func electPrimaryRoutes(
 	nodes map[types.NodeID]types.Node,
 	prev map[netip.Prefix]types.NodeID,
 ) (map[netip.Prefix]types.NodeID, map[types.NodeID]bool) {
-	advertisers := onlineAdvertisers(nodes, slices.Sorted(maps.Keys(nodes)))
+	approvers := advertisers(nodes, slices.Sorted(maps.Keys(nodes)),
+		func(n *types.Node) bool { return n.Approved })
 
-	routes := make(map[netip.Prefix]types.NodeID, len(advertisers))
-	for prefix, candidates := range advertisers {
-		if cur, ok := prev[prefix]; ok &&
-			slices.Contains(candidates, cur) &&
-			!nodes[cur].Unhealthy {
-			routes[prefix] = cur
+	available := func(id types.NodeID) bool {
+		n := nodes[id]
+
+		return servesRoutes(&n) && !n.Unhealthy
+	}
+	healthy := func(id types.NodeID) bool { return !nodes[id].Unhealthy }
+	hasOlderAvailableSession := func(id, oldest types.NodeID) bool {
+		return available(id) && (oldest == 0 ||
+			nodes[id].SessionStart.Before(nodes[oldest].SessionStart))
+	}
+
+	routes := make(map[netip.Prefix]types.NodeID, len(approvers))
+	for prefix, ids := range approvers {
+		var oldest types.NodeID
+
+		// ids ascend, so a tie keeps the lower ID.
+		for _, id := range ids {
+			if hasOlderAvailableSession(id, oldest) {
+				oldest = id
+			}
+		}
+
+		if oldest != 0 {
+			routes[prefix] = oldest
+
 			continue
 		}
 
-		var (
-			selected types.NodeID
-			found    bool
-		)
+		cur, hasPrev := prev[prefix]
+		if hasPrev && slices.Contains(ids, cur) {
+			routes[prefix] = cur
 
-		for _, c := range candidates {
-			if !nodes[c].Unhealthy {
-				selected = c
-				found = true
-
-				break
-			}
+			continue
 		}
 
-		// All-unhealthy fallback: preserve the previous primary only
-		// when it is still a candidate. Falling back to any candidate
-		// would point peers at a node the prober has already declared
-		// unreachable; leaving the prefix unmapped is honest until a
-		// probe cycle picks one that responds.
-		if !found {
-			if cur, ok := prev[prefix]; ok && slices.Contains(candidates, cur) {
-				selected = cur
-				found = true
-			}
-		}
-
-		if found {
-			routes[prefix] = selected
+		if i := slices.IndexFunc(ids, healthy); i >= 0 {
+			routes[prefix] = ids[i]
 		}
 	}
 
@@ -988,7 +1357,7 @@ func (s *NodeStore) ListNodes() views.Slice[types.NodeView] {
 
 	nodeStoreOperations.WithLabelValues("list").Inc()
 
-	return views.SliceOf(s.data.Load().allNodes)
+	return s.data.Load().ListNodes()
 }
 
 // ListPeers returns a slice of all peers for a given node ID.
@@ -1050,7 +1419,90 @@ func (s *NodeStore) PrimaryRouteFor(prefix netip.Prefix) (types.NodeID, bool) {
 // PrimaryRoutesForNode returns the prefixes for which id is the current
 // primary advertiser, sorted so an unchanged node renders identically.
 func (s *NodeStore) PrimaryRoutesForNode(id types.NodeID) []netip.Prefix {
+	return s.data.Load().PrimaryRoutesForNode(id)
+}
+
+// Snapshot is the newest snapshot, for a read that must show one moment.
+// It is immutable; later writes publish a new one.
+func (s *NodeStore) Snapshot() *Snapshot {
+	return s.data.Load()
+}
+
+// SnapshotIndex is a snapshot with its nodes in ID order and by tag. The
+// first list of a snapshot builds it and later lists of that snapshot share
+// it, so neither the snapshot build nor each page of a walk pays for it. It
+// is read-only, its slices too.
+type SnapshotIndex struct {
+	*Snapshot
+
+	byID  []types.NodeView
+	byTag map[string][]types.NodeView
+	tags  []string
+}
+
+// Index is the newest snapshot with its index.
+func (s *NodeStore) Index() *SnapshotIndex {
 	snap := s.data.Load()
+	if idx := snap.index.Load(); idx != nil {
+		return idx
+	}
+
+	idx := &SnapshotIndex{Snapshot: snap, byID: slices.Clone(snap.allNodes), byTag: map[string][]types.NodeView{}}
+	slices.SortFunc(idx.byID, func(a, b types.NodeView) int { return cmp.Compare(a.ID(), b.ID()) })
+
+	for _, nv := range idx.byID {
+		for _, t := range nv.Tags().All() {
+			idx.byTag[t] = append(idx.byTag[t], nv)
+		}
+	}
+
+	idx.tags = slices.Sorted(maps.Keys(idx.byTag))
+
+	// Two lists that race build it twice; either result is right.
+	snap.index.Store(idx)
+
+	return idx
+}
+
+// NodesAfter is the nodes with an ID above after, in ID order.
+func (idx *SnapshotIndex) NodesAfter(after types.NodeID) []types.NodeView {
+	i, _ := slices.BinarySearchFunc(idx.byID, after+1, func(nv types.NodeView, id types.NodeID) int {
+		return cmp.Compare(nv.ID(), id)
+	})
+
+	return idx.byID[i:]
+}
+
+// NodesWithTag is the nodes that have tag, in ID order.
+func (idx *SnapshotIndex) NodesWithTag(tag string) []types.NodeView {
+	return idx.byTag[tag]
+}
+
+// Tags is every tag a node of the snapshot has, sorted.
+func (idx *SnapshotIndex) Tags() []string {
+	return idx.tags
+}
+
+// Node is the node with id in the snapshot.
+func (snap *Snapshot) Node(id types.NodeID) (types.NodeView, bool) {
+	nv, ok := snap.nodeViewsByID[id]
+
+	return nv, ok
+}
+
+// ListNodes is [NodeStore.ListNodes] in this snapshot.
+func (snap *Snapshot) ListNodes() views.Slice[types.NodeView] {
+	return views.SliceOf(snap.allNodes)
+}
+
+// ListNodesByUser is [NodeStore.ListNodesByUser] in this snapshot.
+func (snap *Snapshot) ListNodesByUser(uid types.UserID) views.Slice[types.NodeView] {
+	return views.SliceOf(snap.nodesByUser[uid])
+}
+
+// PrimaryRoutesForNode is [NodeStore.PrimaryRoutesForNode] in this
+// snapshot.
+func (snap *Snapshot) PrimaryRoutesForNode(id types.NodeID) []netip.Prefix {
 	if !snap.isPrimaryRoute[id] {
 		return nil
 	}
@@ -1068,20 +1520,25 @@ func (s *NodeStore) PrimaryRoutesForNode(id types.NodeID) []netip.Prefix {
 	return out
 }
 
-// HANodes returns the prefixes with two or more online advertisers, the
-// candidate set the HA prober needs to monitor.
+// HANodes returns prefixes with multiple online advertisers and lone unhealthy
+// advertisers that need another probe before their route can return.
 func (s *NodeStore) HANodes() map[netip.Prefix][]types.NodeID {
 	snap := s.data.Load()
 
-	advertisers := onlineAdvertisers(
+	online := advertisers(
 		snap.nodesByID,
 		slices.Sorted(maps.Keys(snap.nodesByID)),
+		servesRoutes,
 	)
+
+	unhealthy := func(id types.NodeID) bool {
+		return snap.nodesByID[id].Unhealthy
+	}
 
 	out := make(map[netip.Prefix][]types.NodeID)
 
-	for p, ids := range advertisers {
-		if len(ids) < 2 {
+	for p, ids := range online {
+		if len(ids) < 2 && !slices.ContainsFunc(ids, unhealthy) {
 			continue
 		}
 
@@ -1101,6 +1558,14 @@ func (s *NodeStore) IsNodeHealthy(id types.NodeID) bool {
 	}
 
 	return !n.Unhealthy
+}
+
+// RouterSession reports when id's control session began and whether id may
+// win a primary election: online, unexpired and healthy.
+func (s *NodeStore) RouterSession(id types.NodeID) (time.Time, bool) {
+	n, ok := s.data.Load().nodesByID[id]
+
+	return n.SessionStart, ok && servesRoutes(&n) && !n.Unhealthy
 }
 
 // PrimaryRoutes returns the snapshot's prefix→primary map. The map is
@@ -1154,6 +1619,24 @@ func (s *NodeStore) RebuildPeerMaps() {
 	<-result
 }
 
+// ListNodesByUsers is [NodeStore.ListNodesByUser] for each of uids, from
+// one snapshot.
+func (s *NodeStore) ListNodesByUsers(uids []types.UserID) map[types.UserID]views.Slice[types.NodeView] {
+	timer := prometheus.NewTimer(nodeStoreOperationDuration.WithLabelValues("list_by_user"))
+	defer timer.ObserveDuration()
+
+	nodeStoreOperations.WithLabelValues("list_by_user").Inc()
+
+	snap := s.data.Load()
+	out := make(map[types.UserID]views.Slice[types.NodeView], len(uids))
+
+	for _, uid := range uids {
+		out[uid] = views.SliceOf(snap.nodesByUser[uid])
+	}
+
+	return out
+}
+
 // ListNodesByUser returns a slice of all nodes for a given user ID.
 func (s *NodeStore) ListNodesByUser(uid types.UserID) views.Slice[types.NodeView] {
 	timer := prometheus.NewTimer(nodeStoreOperationDuration.WithLabelValues("list_by_user"))
@@ -1161,5 +1644,5 @@ func (s *NodeStore) ListNodesByUser(uid types.UserID) views.Slice[types.NodeView
 
 	nodeStoreOperations.WithLabelValues("list_by_user").Inc()
 
-	return views.SliceOf(s.data.Load().nodesByUser[uid])
+	return s.data.Load().ListNodesByUser(uid)
 }

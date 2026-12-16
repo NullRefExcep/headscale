@@ -8,9 +8,7 @@ import (
 
 	"github.com/juanfont/headscale/hscontrol/policy/matcher"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"tailscale.com/tailcfg"
 	"tailscale.com/types/views"
-	"tailscale.com/util/deephash"
 )
 
 // peerAddressIndex is private to one snapshot build. It indexes both address
@@ -52,7 +50,10 @@ func newPeerAddressIndex(nodes views.Slice[types.NodeView]) *peerAddressIndex {
 		}
 	}
 
-	slices.SortFunc(idx.addresses, func(a, b peerAddress) int { return a.ip.Compare(b.ip) })
+	slices.SortFunc(
+		idx.addresses,
+		func(a, b peerAddress) int { return a.ip.Compare(b.ip) },
+	)
 
 	return idx
 }
@@ -106,27 +107,17 @@ type peerMembership struct {
 	destinations []int
 }
 
-func (idx *peerAddressIndex) memberships(rules []tailcfg.FilterRule) []peerMembership {
-	matches := matcher.MatchesFromFilterRules(rules)
-
-	ret := make([]peerMembership, 0, len(matches))
-	for i := range matches {
-		ret = append(ret, peerMembership{
-			sources:      idx.matchingNodes(&matches[i], true),
-			destinations: idx.matchingNodes(&matches[i], false),
-		})
-	}
-
-	return ret
-}
-
-func (pm *PolicyManager) buildIndexedPeerMapLocked(nodes views.Slice[types.NodeView]) map[types.NodeID][]types.NodeID {
+// buildIndexedPeerMapLocked retains the upstream visibility rules while
+// resolving each match's endpoints through an address index.
+//
+//nolint:gocyclo // Keep the ordered global, self, via and directed visibility passes together.
+func (pm *PolicyManager) buildIndexedPeerMapLocked(
+	nodes views.Slice[types.NodeView],
+) map[types.NodeID][]types.NodeID {
 	idx := newPeerAddressIndex(nodes)
-	// Bitsets deduplicate edges from overlapping rules without a map allocation
-	// per edge, and preserve the old builder's input-node ordering on output.
 	adjacent := make([][]uint64, nodes.Len())
 	words := (nodes.Len() + 63) / 64
-	add := func(i, j int) {
+	addDirected := func(i, j int) {
 		if nodes.At(i).ID() == nodes.At(j).ID() {
 			return
 		}
@@ -135,92 +126,112 @@ func (pm *PolicyManager) buildIndexedPeerMapLocked(nodes views.Slice[types.NodeV
 			adjacent[i] = make([]uint64, words)
 		}
 
-		if adjacent[j] == nil {
-			adjacent[j] = make([]uint64, words)
-		}
-
 		adjacent[i][j/64] |= uint64(1) << (j % 64)
-		adjacent[j][i/64] |= uint64(1) << (i % 64)
 	}
-	// Global rules apply to every node even when self/via rules are present.
-	// Factor each matcher into source and destination sets, then emit its edges.
-	for i := range pm.matchers {
-		sources := idx.matchingNodes(&pm.matchers[i], true)
+	add := func(i, j int) { addDirected(i, j); addDirected(j, i) }
+	capSrc := make([]bool, nodes.Len())
 
-		destinations := idx.matchingNodes(&pm.matchers[i], false)
+	for i := range pm.matchers {
+		m := &pm.matchers[i]
+		sources := idx.matchingNodes(m, true)
+
+		destinations := idx.matchingNodes(m, false)
 		for _, src := range sources {
+			capSrc[src] = capSrc[src] || m.CapDestsIsTheInternet()
 			for _, dst := range destinations {
 				add(src, dst)
 			}
 		}
 	}
 
-	if pm.needsPerNodeFilter {
-		// Only edges incident to the filter owner may use its self/via rules.
-		// Cache self memberships by user, avoiding both compilation and hashing
-		// of the same potentially large rule set for every owned device.
-		selfCache := make(map[uint][]peerMembership)
-		viaCache := make(map[deephash.Sum][]peerMembership)
+	byID := make(map[types.NodeID][]int, nodes.Len())
+	users := make(map[types.UserID][]int)
 
-		apply := func(owner int, memberships []peerMembership) {
-			for _, members := range memberships {
-				if slices.Contains(members.sources, owner) {
-					for _, dst := range members.destinations {
-						add(owner, dst)
-					}
-				}
+	for i, n := range nodes.All() {
+		byID[n.ID()] = append(byID[n.ID()], i)
+		if !n.IsTagged() && n.UserID().Valid() {
+			uid := n.UserID().Get()
+			users[types.UserID(uid)] = append(users[types.UserID(uid)], i)
+		}
+	}
 
-				if slices.Contains(members.destinations, owner) {
-					for _, src := range members.sources {
-						add(owner, src)
-					}
-				}
+	for _, owned := range users {
+		for _, i := range owned {
+			for _, j := range owned {
+				add(i, j)
 			}
 		}
+	}
+
+	if pm.needsPerNodeFilter {
+		selfCache := make(map[uint][]peerMembership)
+
+		siblings := siblingSelfSources(
+			pm.compiledGrants,
+			nodes,
+			pm.userNodeIdx,
+			pm.ownerIdx,
+		)
 		for owner, node := range nodes.All() {
-			if !node.IsTagged() && node.User().Valid() {
-				userID := node.User().ID()
+			if nodeHasUserIdentity(node) {
+				uid := node.User().ID()
 
-				members, ok := selfCache[userID]
+				members, ok := selfCache[uid]
 				if !ok {
-					var rules []tailcfg.FilterRule
+					for _, m := range nodeOnlyMatchers(pm.compiledGrants, node, pm.userNodeIdx, noViaRules) {
+						members = append(
+							members,
+							peerMembership{
+								sources:      idx.matchingNodes(&m, true),
+								destinations: idx.matchingNodes(&m, false),
+							},
+						)
+					}
 
-					for i := range pm.compiledGrants {
-						cg := &pm.compiledGrants[i]
-						if cg.category == grantCategorySelf {
-							rules = append(rules, compileAutogroupSelf(cg, node, pm.userNodeIdx)...)
+					selfCache[uid] = members
+				}
+
+				for _, m := range members {
+					if slices.Contains(m.sources, owner) {
+						for _, dst := range m.destinations {
+							add(owner, dst)
 						}
 					}
 
-					members = idx.memberships(rules)
-					selfCache[userID] = members
+					if slices.Contains(m.destinations, owner) {
+						for _, src := range m.sources {
+							add(owner, src)
+						}
+					}
 				}
 
-				apply(owner, members)
-			}
-
-			var rules []tailcfg.FilterRule
-
-			for i := range pm.compiledGrants {
-				cg := &pm.compiledGrants[i]
-				if cg.category == grantCategoryVia {
-					rules = append(rules, compileViaForNode(cg, node)...)
+				for peer := range siblings[uid] {
+					for _, j := range byID[peer] {
+						addDirected(owner, j)
+					}
 				}
 			}
 
-			if len(rules) == 0 {
-				continue
+			via := viaSources(pm.compiledGrants, node)
+			for i := range via {
+				for _, src := range idx.matchingNodes(&via[i], true) {
+					add(owner, src)
+				}
 			}
 
-			hash := deephash.Hash(&rules)
-
-			members, ok := viaCache[hash]
-			if !ok {
-				members = idx.memberships(rules)
-				viaCache[hash] = members
+			for _, j := range idx.exits {
+				if loneExitSource(via, loneExitRanges(nodes.At(j))) {
+					addDirected(owner, j)
+				}
 			}
+		}
+	}
 
-			apply(owner, members)
+	for src, capable := range capSrc {
+		if capable {
+			for _, exit := range idx.exits {
+				addDirected(exit, src)
+			}
 		}
 	}
 

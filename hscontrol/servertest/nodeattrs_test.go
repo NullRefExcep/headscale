@@ -168,9 +168,9 @@ func TestNodeAttrsRevokesWhenRemoved(t *testing.T) {
 }
 
 // TestNodeAttrsBaselineCapsAlwaysOn verifies that the baseline caps
-// (Admin, SSH, FileSharing, DefaultAutoUpdate) are emitted on every
-// node regardless of whether the policy mentions them. Taildrive
-// (drive:share / drive:access) is policy-driven and is verified
+// (Admin, SSH, SSHEnvironmentVariables, FileSharing, DefaultAutoUpdate)
+// are emitted on every node regardless of whether the policy mentions them.
+// Taildrive (drive:share / drive:access) is policy-driven and is verified
 // through TestNodeAttrsAddsToBaseline and the integration
 // TestGrantCapDrive flow.
 func TestNodeAttrsBaselineCapsAlwaysOn(t *testing.T) {
@@ -189,6 +189,7 @@ func TestNodeAttrsBaselineCapsAlwaysOn(t *testing.T) {
 			for _, w := range []nodecap.Cap{
 				nodecap.Admin,
 				nodecap.SSH,
+				nodecap.SSHEnvironmentVariables,
 				nodecap.FileSharing,
 				nodecap.DefaultAutoUpdate,
 			} {
@@ -222,6 +223,36 @@ func TestTaildropDisabledWithholdsFileSharingCap(t *testing.T) {
 			return !hasCap(nm, nodecap.FileSharing) &&
 				hasCap(nm, nodecap.Admin) &&
 				hasCap(nm, nodecap.SSH)
+		})
+}
+
+// TestSSHBehaviorIsAnAdminChoice pins a deliberate difference from SaaS, which
+// stamps ssh-behavior-v1 on every node: headscale sends it only through a
+// nodeAttr, so sessions keep their login environment and PAM by default.
+func TestSSHBehaviorIsAnAdminChoice(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t)
+	user := srv.CreateUser(t, "ssh-behavior-user")
+
+	c := servertest.NewClient(t, srv, "ssh-behavior-node", servertest.WithUser(user))
+	c.WaitForCondition(t, "baseline without ssh-behavior-v1", 10*time.Second,
+		func(nm *netmap.NetworkMap) bool {
+			if nm == nil || !nm.SelfNode.Valid() {
+				return false
+			}
+
+			return hasCap(nm, nodecap.SSH) && !hasCap(nm, nodecap.SSHBehaviorV1)
+		})
+
+	reloadPolicy(t, srv, `{
+		"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+		"nodeAttrs": [{"target": ["*"], "attr": ["ssh-behavior-v1"]}]
+	}`)
+
+	c.WaitForCondition(t, "ssh-behavior-v1 through a nodeAttr", 10*time.Second,
+		func(nm *netmap.NetworkMap) bool {
+			return hasCap(nm, nodecap.SSHBehaviorV1)
 		})
 }
 
@@ -463,6 +494,86 @@ func TestSuggestExitNodeDefaultOnPeerCapMap(t *testing.T) {
 
 	viewer.WaitForCondition(t, "peer suggest-exit-node gone after unapprove",
 		10*time.Second, peerHasCap(false))
+}
+
+// TestSuggestExitNodeNotLimitedByNodeAttrs pins the SaaS behaviour that
+// nodeAttrs cannot narrow the default: an approved exit node the policy
+// does not name stays suggested (issue #3733, capture
+// nodeattrs-attr-c15-suggest-exit-node-subset).
+func TestSuggestExitNodeNotLimitedByNodeAttrs(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t)
+	alice := srv.CreateUser(t, "alice")
+	bob := srv.CreateUser(t, "bob")
+
+	wanted := servertest.NewClient(t, srv, "sel-wanted", servertest.WithUser(alice))
+	other := servertest.NewClient(t, srv, "sel-other", servertest.WithUser(bob))
+	viewer := servertest.NewClient(t, srv, "sel-viewer", servertest.WithUser(bob))
+
+	exitRoutes := []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/0"),
+		netip.MustParsePrefix("::/0"),
+	}
+
+	peerHasCap := func(name string, want bool) func(*netmap.NetworkMap) bool {
+		return func(nm *netmap.NetworkMap) bool {
+			if nm == nil {
+				return false
+			}
+
+			for _, peer := range nm.Peers {
+				if peer.ComputedName() == name {
+					return peer.CapMap().Contains(nodecap.SuggestExitNode) == want
+				}
+			}
+
+			return false
+		}
+	}
+
+	acl := `"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]`
+	reloadPolicy(t, srv, `{`+acl+`}`)
+
+	for _, c := range []*servertest.TestClient{wanted, other} {
+		c.Direct().SetHostinfo(&tailcfg.Hostinfo{
+			BackendLogID: "servertest-" + c.Name,
+			Hostname:     c.Name,
+			RoutableIPs:  exitRoutes,
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		require.NoError(t, c.Direct().SendUpdate(ctx))
+		cancel()
+
+		_, ch, err := srv.State().SetApprovedRoutes(findNodeID(t, srv, c.Name), exitRoutes)
+		require.NoError(t, err)
+		srv.App.Change(ch)
+	}
+
+	viewer.WaitForCondition(t, "default suggest on sel-wanted",
+		10*time.Second, peerHasCap("sel-wanted", true))
+	viewer.WaitForCondition(t, "default suggest on sel-other",
+		10*time.Second, peerHasCap("sel-other", true))
+
+	reloadPolicy(t, srv, `{`+acl+`,
+		"nodeAttrs": [{
+			"target": ["alice@"],
+			"attr":   ["suggest-exit-node"]
+		}]
+	}`)
+
+	// The grant lands on the target's own view; wait for it so the
+	// peer views below are read after the new policy took effect.
+	wanted.WaitForCondition(t, "target holds the grant",
+		10*time.Second, func(nm *netmap.NetworkMap) bool {
+			return hasCap(nm, nodecap.SuggestExitNode)
+		})
+
+	viewer.WaitForCondition(t, "target exit node keeps suggest",
+		10*time.Second, peerHasCap("sel-wanted", true))
+	viewer.WaitForCondition(t, "non-target exit node keeps suggest",
+		10*time.Second, peerHasCap("sel-other", true))
 }
 
 // firstResolver returns the address of the first DNS resolver in nm.

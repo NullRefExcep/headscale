@@ -2,17 +2,25 @@ package hscontrol
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/netip"
+	"path"
+	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2/humatest"
 	apiv2 "github.com/juanfont/headscale/hscontrol/api/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"tailscale.com/tailcfg"
 )
 
 // registerAPIV2 builds a humatest API with the v2 operations registered over the
@@ -53,6 +61,11 @@ func newDeviceTestEnv(t *testing.T) deviceTestEnv {
 
 	node := app.state.CreateRegisteredNodeForTest(user, "contract-dut")
 	node.User = user
+
+	pak, err := app.state.GetPreAuthKeyByID(*node.AuthKeyID)
+	require.NoError(t, err)
+
+	node.AuthKey = pak.AsCredential()
 	view := app.state.PutNodeInStoreForTest(*node)
 
 	return deviceTestEnv{
@@ -107,6 +120,22 @@ func getDeviceRoutes(t *testing.T, api humatest.TestAPI, deviceID string) apiv2.
 	return routes
 }
 
+func getDevicePostureAttributes(
+	t *testing.T,
+	api humatest.TestAPI,
+	deviceID string,
+) apiv2.DevicePostureAttributes {
+	t.Helper()
+
+	resp := api.Get("/api/v2/device/" + deviceID + "/attributes")
+	require.Equalf(t, http.StatusOK, resp.Code, "body: %s", resp.Body)
+
+	var attrs apiv2.DevicePostureAttributes
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &attrs))
+
+	return attrs
+}
+
 func approvedRouteStrings(nv types.NodeView) []string {
 	return util.PrefixesToString(nv.ApprovedRoutes().AsSlice())
 }
@@ -126,7 +155,7 @@ func TestAPIv2Device_Get(t *testing.T) {
 	assert.True(t, dev.Authorized)
 	assert.Equal(t, e.user.Username(), dev.User)
 	assert.NotNil(t, dev.Tags)
-	assert.True(t, dev.KeyExpiryDisabled, "seeded node has no expiry")
+	assert.False(t, dev.KeyExpiryDisabled, "a user node's key expiry is on")
 	assert.NotEmpty(t, dev.Addresses)
 
 	// Server-side cross-check.
@@ -138,11 +167,83 @@ func TestAPIv2Device_Get(t *testing.T) {
 	assert.Equal(t, n.IPsAsString(), dev.Addresses)
 }
 
+// TestAPIv2Device_EmptyRouteLists: fields=all sends a device's route lists
+// even when they are empty; the default read leaves them out.
+func TestAPIv2Device_EmptyRouteLists(t *testing.T) {
+	e := newDeviceTestEnv(t)
+
+	all := e.api.Get("/api/v2/device/" + e.deviceID + "?fields=all")
+	require.Equalf(t, http.StatusOK, all.Code, "body: %s", all.Body)
+	assert.Contains(t, all.Body.String(), `"advertisedRoutes":[]`)
+	assert.Contains(t, all.Body.String(), `"enabledRoutes":[]`)
+
+	def := e.api.Get("/api/v2/device/" + e.deviceID)
+	require.Equalf(t, http.StatusOK, def.Code, "body: %s", def.Body)
+	assert.NotContains(t, def.Body.String(), "advertisedRoutes")
+	assert.NotContains(t, def.Body.String(), "enabledRoutes")
+}
+
+// TestAPIv2Device_NameIsFQDN: with a base domain, a device's name is its
+// MagicDNS FQDN, in a read and in the list.
+func TestAPIv2Device_NameIsFQDN(t *testing.T) {
+	e := newDeviceTestEnv(t)
+	e.app.cfg.DNSConfig.BaseDomain = "tailnet.example.com"
+
+	assert.Equal(t, "contract-dut.tailnet.example.com", getDevice(t, e.api, e.deviceID).Name)
+
+	resp := e.api.Get("/api/v2/tailnet/-/devices")
+	require.Equalf(t, http.StatusOK, resp.Code, "body: %s", resp.Body)
+
+	var list struct{ Devices []apiv2.Device }
+	require.NoError(t, json.Unmarshal(resp.Body.Bytes(), &list))
+	require.Len(t, list.Devices, 1)
+	assert.Equal(t, "contract-dut.tailnet.example.com", list.Devices[0].Name)
+}
+
 func TestAPIv2Device_Get_UnknownID_404(t *testing.T) {
 	e := newDeviceTestEnv(t)
 
 	assert.Equal(t, http.StatusNotFound, e.api.Get("/api/v2/device/999999").Code)
 	assert.Equal(t, http.StatusNotFound, e.api.Get("/api/v2/device/not-a-number").Code)
+}
+
+func TestAPIv2Device_GetPostureAttributes(t *testing.T) {
+	e := newDeviceTestEnv(t)
+
+	t.Run("unknown address", func(t *testing.T) {
+		resp := e.api.Get("/api/v2/device/" + e.deviceID + "/attributes")
+		require.Equalf(t, http.StatusOK, resp.Code, "body: %s", resp.Body)
+		// SaaS leaves expiries out when no attribute has one.
+		assert.JSONEq(t, `{"attributes":{}}`, resp.Body.String())
+	})
+
+	for _, test := range []struct {
+		name string
+		addr string
+	}{
+		{name: "IPv4", addr: "203.0.113.10"},
+		{name: "IPv6", addr: "2001:db8::10"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, e.app.state.SetLastControlAddress(
+				e.nodeID,
+				netip.MustParseAddr(test.addr),
+			))
+
+			attrs := getDevicePostureAttributes(t, e.api, e.deviceID)
+			assert.Equal(t, map[string]any{"type": "IpAddr", "value": test.addr}, attrs.Attributes["ip:publicAddress"])
+			assert.Empty(t, attrs.Expiries)
+		})
+	}
+}
+
+func TestAPIv2Device_GetPostureAttributes_UnknownID_404(t *testing.T) {
+	e := newDeviceTestEnv(t)
+
+	assert.Equal(t, http.StatusNotFound,
+		e.api.Get("/api/v2/device/999999/attributes").Code)
+	assert.Equal(t, http.StatusNotFound,
+		e.api.Get("/api/v2/device/not-a-number/attributes").Code)
 }
 
 func TestAPIv2Device_List(t *testing.T) {
@@ -216,7 +317,8 @@ func TestAPIv2Device_SetTags(t *testing.T) {
 	assert.True(t, n.IsTagged())
 	assert.Equal(t, []string{"tag:ci"}, n.Tags().AsSlice())
 	assert.False(t, n.User().Valid())
-	assert.Equal(t, types.TaggedDevices.Username(), getDevice(t, e.api, e.deviceID).User)
+	assert.Equal(t, e.user.Username(), getDevice(t, e.api, e.deviceID).User,
+		"a tagged device shows the login that made its key")
 
 	// Two tags (sorted).
 	require.Equal(t, http.StatusOK, setTags([]string{"tag:ci", "tag:prod"}))
@@ -238,23 +340,37 @@ func TestAPIv2Device_SetTags(t *testing.T) {
 	assert.Equal(t, []string{"tag:prod"}, e.srvNode(t).Tags().AsSlice())
 }
 
+// As on Tailscale (capture expire-key-expiry K1-K5, X1-X5): the key switch
+// keeps the expiry time, and expire writes the time whatever the switch says.
 func TestAPIv2Device_SetKey(t *testing.T) {
 	e := newDeviceTestEnv(t)
-	e.seedExpiry(t, time.Now().Add(24*time.Hour))
+	at := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+	e.seedExpiry(t, at)
 
-	require.True(t, e.srvNode(t).Expiry().Valid(), "precondition: node has an expiry")
+	setKey := func(disabled bool) {
+		t.Helper()
+		require.Equal(t, http.StatusOK,
+			e.api.Post("/api/v2/device/"+e.deviceID+"/key", map[string]any{"keyExpiryDisabled": disabled}).Code)
+	}
+
 	assert.False(t, getDevice(t, e.api, e.deviceID).KeyExpiryDisabled)
 
-	require.Equal(t, http.StatusOK,
-		e.api.Post("/api/v2/device/"+e.deviceID+"/key", map[string]any{"keyExpiryDisabled": true}).Code)
-	assert.True(t, getDevice(t, e.api, e.deviceID).KeyExpiryDisabled)
-	assert.False(t, e.srvNode(t).Expiry().Valid(), "expiry cleared")
+	setKey(true)
 
-	// Re-enable is accepted as a no-op; expiry stays cleared.
-	require.Equal(t, http.StatusOK,
-		e.api.Post("/api/v2/device/"+e.deviceID+"/key", map[string]any{"keyExpiryDisabled": false}).Code)
-	assert.True(t, getDevice(t, e.api, e.deviceID).KeyExpiryDisabled)
-	assert.False(t, e.srvNode(t).Expiry().Valid())
+	d := getDevice(t, e.api, e.deviceID)
+	assert.True(t, d.KeyExpiryDisabled)
+	require.NotNil(t, d.Expires)
+	assert.True(t, at.Equal(*d.Expires), "the time is kept")
+
+	// Expire writes the time; the switch keeps the node logged in.
+	require.Equal(t, http.StatusOK, e.api.Post("/api/v2/device/"+e.deviceID+"/expire", map[string]any{}).Code)
+	assert.False(t, e.srvNode(t).IsExpired(), "a node with key expiry off stays")
+	assert.True(t, getDevice(t, e.api, e.deviceID).Expires.Before(time.Now().Add(time.Second)))
+
+	// Turning the switch off lets the past time count.
+	setKey(false)
+	assert.False(t, getDevice(t, e.api, e.deviceID).KeyExpiryDisabled)
+	assert.True(t, e.srvNode(t).IsExpired())
 }
 
 func TestAPIv2Device_SetRoutes(t *testing.T) {
@@ -278,7 +394,7 @@ func TestAPIv2Device_SetRoutes(t *testing.T) {
 	assert.Empty(t, dr.Advertised)
 	assert.Contains(t, getDeviceRoutes(t, e.api, e.deviceID).Enabled, "10.0.0.0/24")
 	assert.Contains(t, approvedRouteStrings(e.srvNode(t)), "10.0.0.0/24")
-	assert.Empty(t, e.srvNode(t).AnnouncedRoutes())
+	assert.Empty(t, e.srvNode(t).AnnouncedRoutes().AsSlice())
 
 	// Two routes.
 	setRoutes([]string{"10.0.0.0/24", "192.168.0.0/24"})
@@ -312,11 +428,25 @@ func TestAPIv2Device_SetAuthorized(t *testing.T) {
 		e.api.Post("/api/v2/device/"+e.deviceID+"/authorized", map[string]any{"authorized": true}).Code)
 	assert.True(t, getDevice(t, e.api, e.deviceID).Authorized)
 
-	// De-authorize is rejected; the node stays present and authorized.
-	bad := e.api.Post("/api/v2/device/"+e.deviceID+"/authorized", map[string]any{"authorized": false})
-	assert.Equal(t, http.StatusBadRequest, bad.Code)
-	assert.Contains(t, bad.Body.String(), `"message"`)
-	assert.True(t, getDevice(t, e.api, e.deviceID).Authorized)
+	for body, want := range map[string]int{
+		`{"authorized":`:         http.StatusBadRequest,
+		`{}`:                     http.StatusUnprocessableEntity,
+		`null`:                   http.StatusUnprocessableEntity,
+		`{"authorized":null}`:    http.StatusUnprocessableEntity,
+		`{"authorized":"false"}`: http.StatusUnprocessableEntity,
+	} {
+		resp := e.api.Post("/api/v2/device/"+e.deviceID+"/authorized", "Content-Type: application/json", strings.NewReader(body))
+		assert.Equal(t, want, resp.Code, body)
+		require.True(t, getDevice(t, e.api, e.deviceID).Authorized, body)
+	}
+
+	for _, approved := range []bool{false, false, true, true} {
+		resp := e.api.Post("/api/v2/device/"+e.deviceID+"/authorized", map[string]any{"authorized": approved})
+		require.Equal(t, http.StatusOK, resp.Code)
+		assert.Equal(t, "null", strings.TrimSpace(resp.Body.String()))
+		assert.Equal(t, "application/json", resp.Header().Get("Content-Type"))
+		assert.Equal(t, approved, getDevice(t, e.api, e.deviceID).Authorized)
+	}
 }
 
 func TestAPIv2Device_Delete(t *testing.T) {
@@ -330,6 +460,12 @@ func TestAPIv2Device_Delete(t *testing.T) {
 
 	// Delete again is 404.
 	assert.Equal(t, http.StatusNotFound, e.api.Delete("/api/v2/device/"+e.deviceID).Code)
+
+	// So is an approval decision for it.
+	for _, authorized := range []bool{true, false} {
+		assert.Equal(t, http.StatusNotFound,
+			e.api.Post("/api/v2/device/"+e.deviceID+"/authorized", map[string]any{"authorized": authorized}).Code)
+	}
 }
 
 func containsDeviceID(devs []apiv2.Device, id string) bool {
@@ -340,4 +476,204 @@ func containsDeviceID(devs []apiv2.Device, id string) bool {
 	}
 
 	return false
+}
+
+// routesAPICompatSkipReasons lists route API answers where headscale differs
+// from SaaS, keyed <test_id>/<step>/<i>/<check>, where <i> is the call's index
+// in its step. A listed check that matches fails, so a fix must delete its
+// entry.
+var routesAPICompatSkipReasons = map[string]string{}
+
+// routeCall is one routes API answer, as the compat replays compare it.
+type routeCall struct {
+	status              int
+	advertised, enabled []string
+	message             string
+}
+
+// TestAPIv2Device_SetRoutesCompat replays the admin's route calls on routers
+// announcing the tailnet's own addresses and compares each answer with SaaS.
+//
+// Test data source: policy/v2/testdata/routes_results/routes-t4-admin.hujson,
+// shared with TestRoutesCompat* and TestRoutesTailnetOverlapCompat.
+func TestAPIv2Device_SetRoutesCompat(t *testing.T) {
+	c := readRoutesCapture(t, "routes-t4-admin")
+	app := createTestApp(t)
+	api := registerAPIV2(t, app)
+	devices := seedCaptureRouters(t, app, c)
+
+	replayRouteCalls(t, c, "", func(a testcapture.Action, alias string) routeCall {
+		target := "/api/v2/device/" + devices[alias] + "/routes"
+		if a.Method == http.MethodPost {
+			resp := api.Post(target, a.Body)
+
+			return v2RouteCall(t, resp.Code, resp.Body.Bytes())
+		}
+
+		resp := api.Get(target)
+
+		return v2RouteCall(t, resp.Code, resp.Body.Bytes())
+	})
+}
+
+func readRoutesCapture(t *testing.T, id string) *testcapture.Capture {
+	t.Helper()
+
+	c, err := testcapture.Read(filepath.Join("policy", "v2", "testdata", "routes_results", id+".hujson"))
+	require.NoError(t, err)
+
+	return c
+}
+
+// seedCaptureRouters puts every topology node that announces routes into the
+// NodeStore with its tags, announcing them, and returns the device IDs by
+// alias.
+func seedCaptureRouters(t *testing.T, app *Headscale, c *testcapture.Capture) map[string]string {
+	t.Helper()
+
+	user := app.state.CreateUserForTest("capture-owner")
+	devices := map[string]string{}
+
+	for alias, topo := range c.Topology.Nodes {
+		if len(topo.RoutableIPs) == 0 {
+			continue
+		}
+
+		var announced []netip.Prefix
+
+		for _, r := range topo.RoutableIPs {
+			announced = append(announced, netip.MustParsePrefix(r))
+		}
+
+		node := app.state.CreateRegisteredNodeForTest(user, alias)
+		node.User = user
+		node.Tags = topo.Tags
+		node.Hostinfo = &tailcfg.Hostinfo{Hostname: alias, RoutableIPs: announced}
+
+		// Who may set a router's routes can hang on its owner.
+		nv := app.state.PutNodeInStoreForTest(*node)
+		require.Equalf(t, len(topo.Tags) > 0, nv.IsTagged(), "%s: tagged as captured", alias)
+
+		devices[alias] = nv.StringID()
+	}
+
+	return devices
+}
+
+// replayRouteCalls sends each routes call of the capture's steps, in order,
+// through call and compares the answer with SaaS's. prefix names the API in
+// the check names, so one capture can be replayed against more than one.
+func replayRouteCalls(
+	t *testing.T,
+	c *testcapture.Capture,
+	prefix string,
+	call func(a testcapture.Action, alias string) routeCall,
+) {
+	t.Helper()
+
+	replayed := 0
+
+	for _, step := range c.Steps {
+		for i, a := range step.Actions {
+			alias, isDevice := strings.CutPrefix(a.Path, "/device/{device:")
+			alias, isRoutes := strings.CutSuffix(alias, "}/routes")
+
+			if a.Kind != "api" || !isDevice || !isRoutes {
+				continue
+			}
+
+			replayed++
+			key := fmt.Sprintf("%s/%s/%d/%s", c.TestID, step.Name, i, prefix)
+
+			t.Run(fmt.Sprintf("%s/%d", step.Name, i), func(t *testing.T) {
+				want, got := saasRouteCall(t, a), call(a, alias)
+
+				compatCheck(t, key+"status", strconv.Itoa(want.status), strconv.Itoa(got.status))
+
+				if want.status == http.StatusOK && got.status == http.StatusOK {
+					compatCheck(t, key+"advertised", sortedStrings(want.advertised), sortedStrings(got.advertised))
+					compatCheck(t, key+"enabled", sortedStrings(want.enabled), sortedStrings(got.enabled))
+				} else {
+					compatChecksNotRun(t, key+"advertised", key+"enabled")
+				}
+
+				if want.status != http.StatusOK && got.status == want.status {
+					// Headscale may wrap SaaS's text in more context.
+					msg := got.message
+					if strings.Contains(msg, want.message) {
+						msg = want.message
+					}
+
+					compatCheck(t, key+"message", want.message, msg)
+				} else {
+					compatChecksNotRun(t, key+"message")
+				}
+			})
+		}
+	}
+
+	require.Positive(t, replayed, "%s: no routes calls in the capture", c.TestID)
+}
+
+// saasRouteCall is the answer SaaS gave to a.
+func saasRouteCall(t *testing.T, a testcapture.Action) routeCall {
+	t.Helper()
+
+	var body struct {
+		Advertised []string `json:"advertisedRoutes"`
+		Enabled    []string `json:"enabledRoutes"`
+		Message    string   `json:"message"`
+	}
+	require.NoError(t, json.Unmarshal(a.Response, &body))
+
+	return routeCall{a.Status, body.Advertised, body.Enabled, body.Message}
+}
+
+// v2RouteCall reads a v2 routes answer.
+func v2RouteCall(t *testing.T, status int, raw []byte) routeCall {
+	t.Helper()
+
+	var body struct {
+		apiv2.DeviceRoutes
+
+		Message string `json:"message"`
+	}
+	require.NoErrorf(t, json.Unmarshal(raw, &body), "body: %s", raw)
+
+	return routeCall{status, body.Advertised, body.Enabled, body.Message}
+}
+
+// compatCheck compares one rendering of a check, honouring
+// routesAPICompatSkipReasons.
+func compatCheck(t *testing.T, key, want, got string) {
+	t.Helper()
+
+	t.Run(path.Base(key), func(t *testing.T) {
+		reason, listed := routesAPICompatSkipReasons[key]
+
+		switch {
+		case listed && want == got:
+			t.Errorf("matches SaaS; delete routesAPICompatSkipReasons[%q] (%s)", key, reason)
+		case listed:
+			t.Skip(reason)
+		default:
+			assert.Equal(t, want, got)
+		}
+	})
+}
+
+// compatChecksNotRun fails for a listed check that cannot run, since its
+// entry could never go stale.
+func compatChecksNotRun(t *testing.T, keys ...string) {
+	t.Helper()
+
+	for _, key := range keys {
+		if _, listed := routesAPICompatSkipReasons[key]; listed {
+			t.Errorf("check %q does not run for this answer; delete its skip entry", key)
+		}
+	}
+}
+
+func sortedStrings(s []string) string {
+	return fmt.Sprint(slices.Sorted(slices.Values(s)))
 }

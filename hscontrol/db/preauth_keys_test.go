@@ -1,8 +1,12 @@
 package db
 
 import (
+	"context"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+	"tailscale.com/types/key"
 )
 
 func TestCreatePreAuthKey(t *testing.T) {
@@ -53,7 +58,7 @@ func TestCreatePreAuthKey(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			require.NoError(t, err)
 
 			tt.test(t, db)
@@ -105,7 +110,7 @@ func TestPreAuthKeyACLTags(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			require.NoError(t, err)
 
 			tt.test(t, db)
@@ -113,8 +118,90 @@ func TestPreAuthKeyACLTags(t *testing.T) {
 	}
 }
 
+func TestDestroyPreAuthKeyKeepsReferencedEphemeralKey(t *testing.T) {
+	db, err := newSQLiteTestDB(t)
+	require.NoError(t, err)
+
+	user := db.CreateUserForTest("ephemeral-key-user")
+	pak, err := db.CreatePreAuthKey(user.TypedID(), true, true, nil, nil)
+	require.NoError(t, err)
+
+	node := &types.Node{
+		Hostname: "ephemeral-key-node", UserID: &user.ID, AuthKeyID: &pak.ID,
+		Ephemeral: true,
+	}
+	require.NoError(t, db.DB.Create(node).Error)
+	require.NoError(t, db.DeletePreAuthKey(pak.ID))
+
+	nodes, err := db.ListNodes()
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	require.True(t, nodes[0].IsEphemeral(), "reload must preserve ephemerality")
+
+	retained, err := db.GetPreAuthKeyByID(pak.ID)
+	require.NoError(t, err)
+	require.NotNil(t, retained.Revoked)
+	require.Error(t, retained.Validate())
+	require.NoError(t, db.DeletePreAuthKey(pak.ID))
+	again, err := db.GetPreAuthKeyByID(pak.ID)
+	require.NoError(t, err)
+	require.Equal(t, retained.Revoked, again.Revoked)
+
+	cutoff := time.Now().Add(time.Hour)
+	count, err := db.DestroyRevokedCredentialsBefore(cutoff)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.NoError(t, db.DeleteNode(node))
+	count, err = db.DestroyRevokedCredentialsBefore(cutoff)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+
+	_, err = db.GetPreAuthKeyByID(pak.ID)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+	unused, err := db.CreatePreAuthKey(user.TypedID(), true, true, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.DeletePreAuthKey(unused.ID))
+	_, err = db.GetPreAuthKeyByID(unused.ID)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}
+
+// createTokenKey makes a key as a token's create does.
+func createTokenKey(db *HSDatabase) (*types.PreAuthKeyNew, error) {
+	return Write(db.DB, func(tx *gorm.DB) (*types.PreAuthKeyNew, error) {
+		_, made, err := CreatePreAuthKeyFrom(tx, NewPreAuthKey{Tags: []string{"tag:ci"}, Reusable: true, ByToken: true})
+
+		return made, err
+	})
+}
+
+// TestCreateTokenPreAuthKeyIsAtomic: a key a token makes is marked in the
+// insert that creates it, so no key exists without its mark.
+func TestCreateTokenPreAuthKeyIsAtomic(t *testing.T) {
+	db, err := newSQLiteTestDB(t)
+	require.NoError(t, err)
+
+	pak, err := createTokenKey(db)
+	require.NoError(t, err)
+
+	got, err := db.GetPreAuthKeyByID(pak.ID)
+	require.NoError(t, err)
+	assert.True(t, got.CreatedByToken)
+
+	require.NoError(t, db.DB.Exec(`CREATE TRIGGER refuse_mark
+		BEFORE INSERT ON credentials WHEN NEW.created_by_token
+		BEGIN SELECT RAISE(ABORT, 'refused'); END`).Error)
+
+	_, err = createTokenKey(db)
+	require.Error(t, err)
+
+	keys, err := db.ListPreAuthKeys()
+	require.NoError(t, err)
+	assert.Len(t, keys, 1, "the failed create left a key behind")
+}
+
 func TestCannotDeleteAssignedPreAuthKey(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 	user, err := db.CreateUser(types.User{Name: "test8"})
 	require.NoError(t, err)
@@ -133,11 +220,11 @@ func TestCannotDeleteAssignedPreAuthKey(t *testing.T) {
 
 	err = db.DB.Where("kind = ? AND id = ?", types.CredentialPreAuthKey, key.ID).
 		Delete(&types.Credential{}).Error
-	require.ErrorContains(t, err, "constraint failed: FOREIGN KEY constraint failed")
+	require.ErrorIs(t, err, gorm.ErrForeignKeyViolated)
 }
 
 func TestPreAuthKeyAuthentication(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("test-user")
@@ -161,6 +248,21 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 			wantFindErr:     true,
 			findErrIs:       ErrPreAuthKeyNotFound,
 			wantValidateErr: false,
+		},
+		{
+			name: "text_before_prefix_rejected",
+			setupKey: func() string {
+				keyStr, err := db.CreatePreAuthKey(
+					user.TypedID(),
+					true, false, nil, []string{"tag:test"},
+				)
+				require.NoError(t, err)
+
+				// The prefix must start the key, not merely appear in it.
+				return "x" + keyStr.Key
+			},
+			wantFindErr: true,
+			findErrIs:   ErrPreAuthKeyNotFound,
 		},
 		{
 			name: "new_key_sha256",
@@ -333,7 +435,7 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 // TestPreAuthKeysHaveUniqueIdentifiers verifies that freshly created pre-auth
 // keys get distinct identifiers in the unified credentials table.
 func TestPreAuthKeysHaveUniqueIdentifiers(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user, err := db.CreateUser(types.User{Name: "test-unique"})
@@ -360,7 +462,7 @@ func TestPreAuthKeysHaveUniqueIdentifiers(t *testing.T) {
 // compare-and-set: a second call against an already-used key reports
 // PAKError("authkey already used") rather than silently succeeding.
 func TestUsePreAuthKeyAtomicCAS(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user, err := db.CreateUser(types.User{Name: "atomic-cas"})
@@ -398,11 +500,241 @@ func TestUsePreAuthKeyAtomicCAS(t *testing.T) {
 	assert.Equal(t, "authkey already used", pakErr.Error())
 }
 
+// TestClaimPreAuthKeyAfterRevoke: a registration read and checked its key,
+// then the key was revoked or expired. The claim in the registration's
+// transaction refuses it, so an end that answered holds for every key.
+func TestClaimPreAuthKeyAfterRevoke(t *testing.T) {
+	test := func(t *testing.T, db *HSDatabase) {
+		t.Helper()
+
+		user, err := db.CreateUser(types.User{Name: "claim"})
+		require.NoError(t, err)
+
+		claim := func(k *types.PreAuthKey, consume bool) error {
+			return db.Write(func(tx *gorm.DB) error { return ClaimPreAuthKey(tx, k, consume) })
+		}
+
+		ends := []struct {
+			end  func(uint64) error
+			want string
+		}{
+			{db.RevokePreAuthKey, "authkey revoked"},
+			{db.ExpirePreAuthKey, "authkey expired"},
+		}
+
+		for _, end := range ends {
+			for _, reusable := range []bool{false, true} {
+				made, err := db.CreatePreAuthKey(user.TypedID(), reusable, false, new(time.Now().Add(time.Hour)), nil)
+				require.NoError(t, err)
+
+				read, err := db.GetPreAuthKey(made.Key)
+				require.NoError(t, err)
+				require.NoError(t, read.Validate(), "checked before the end")
+
+				require.NoError(t, end.end(read.ID))
+
+				err = claim(read, !reusable)
+
+				var pakErr types.PAKError
+				require.ErrorAs(t, err, &pakErr)
+				require.Equal(t, end.want, pakErr.Error())
+
+				after, err := db.GetPreAuthKeyByID(read.ID)
+				require.NoError(t, err)
+				require.False(t, after.Used, "a refused claim uses nothing")
+			}
+		}
+
+		t.Run("a reusable key stays unused", func(t *testing.T) {
+			made, err := db.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
+			require.NoError(t, err)
+
+			read, err := db.GetPreAuthKey(made.Key)
+			require.NoError(t, err)
+			require.NoError(t, claim(read, false))
+			require.NoError(t, claim(read, false))
+
+			after, err := db.GetPreAuthKeyByID(read.ID)
+			require.NoError(t, err)
+			require.False(t, after.Used)
+		})
+
+		t.Run("a removed key", func(t *testing.T) {
+			require.ErrorIs(t, claim(&types.PreAuthKey{ID: 99999}, false), ErrPreAuthKeyNotFound)
+		})
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := newSQLiteTestDB(t)
+		require.NoError(t, err)
+		test(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) { test(t, newPostgresTestDB(t)) })
+}
+
+// TestListPreAuthKeysPage: a page holds the keys its filters both match,
+// in ID order, revoked ones too, and names the keys a node refers to.
+func TestListPreAuthKeysPage(t *testing.T) {
+	test := func(t *testing.T, db *HSDatabase) {
+		t.Helper()
+
+		alice, err := db.CreateUser(types.User{Name: "alice"})
+		require.NoError(t, err)
+
+		bob, err := db.CreateUser(types.User{Name: "bob"})
+		require.NoError(t, err)
+
+		ids := make([]uint64, 0, 7)
+
+		for _, k := range []struct {
+			user *types.UserID
+			tags []string
+		}{
+			{alice.TypedID(), nil},
+			{alice.TypedID(), []string{"tag:ci"}}, // a legacy tagged key: its maker in the owner column
+			{bob.TypedID(), nil},
+			{nil, []string{"tag:ci", "tag:web"}},
+			{alice.TypedID(), nil},
+			{nil, []string{"tag:CI"}},
+			{nil, []string{"tag:cid"}},
+		} {
+			made, err := db.CreatePreAuthKey(k.user, false, false, nil, k.tags)
+			require.NoError(t, err)
+
+			ids = append(ids, made.ID)
+		}
+
+		require.NoError(t, db.RevokePreAuthKey(ids[2]))
+
+		node := types.Node{Hostname: "n", UserID: &alice.ID, AuthKeyID: &ids[4], MachineKey: key.NewMachine().Public(), NodeKey: key.NewNode().Public()}
+		require.NoError(t, db.DB.Save(&node).Error)
+
+		for _, tt := range []struct {
+			name string
+			f    PreAuthKeyFilter
+			want []uint64
+		}{
+			{"every key", PreAuthKeyFilter{}, ids},
+			{"a user's keys, not the tagged key it made", PreAuthKeyFilter{User: *alice.TypedID()}, []uint64{ids[0], ids[4]}},
+			{"a revoked key", PreAuthKeyFilter{User: *bob.TypedID()}, []uint64{ids[2]}},
+			{"a tag, exactly", PreAuthKeyFilter{Tag: "tag:ci"}, []uint64{ids[1], ids[3]}},
+			{"both must match", PreAuthKeyFilter{User: *alice.TypedID(), Tag: "tag:ci"}, nil},
+			{"an unknown user", PreAuthKeyFilter{User: 99999}, nil},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				var (
+					got   []uint64
+					after uint64
+				)
+
+				for {
+					page, refs, err := db.ListPreAuthKeysPage(t.Context(), after, 1, tt.f)
+					require.NoError(t, err)
+
+					for _, k := range page {
+						got = append(got, k.ID)
+						require.Equal(t, k.ID == ids[4], refs.Contains(k.ID))
+					}
+
+					if len(page) < 1 {
+						break
+					}
+
+					after = page[len(page)-1].ID
+				}
+
+				require.Equal(t, tt.want, got)
+			})
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		_, _, err = db.ListPreAuthKeysPage(ctx, 0, 2, PreAuthKeyFilter{})
+		require.ErrorIs(t, err, context.Canceled, "the list ends with its request")
+
+		k, referenced, err := db.GetPreAuthKeyWithReference(t.Context(), ids[4])
+		require.NoError(t, err)
+		require.True(t, referenced)
+		require.Equal(t, ids[4], k.ID)
+
+		_, _, err = db.GetPreAuthKeyWithReference(t.Context(), 99999)
+		require.ErrorIs(t, err, ErrPreAuthKeyNotFound)
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := newSQLiteTestDB(t)
+		require.NoError(t, err)
+		test(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) { test(t, newPostgresTestDB(t)) })
+}
+
+// TestListPreAuthKeysPageQueries: what a page costs does not grow with how
+// few keys its filter matches. A filter that matches none of many keys is
+// one query; rows the SQL selects and Go drops are read in batches that
+// grow, whatever the page size.
+func TestListPreAuthKeysPageQueries(t *testing.T) {
+	test := func(t *testing.T, db *HSDatabase) {
+		t.Helper()
+
+		user, err := db.CreateUser(types.User{Name: "many"})
+		require.NoError(t, err)
+
+		const keys = 3000
+
+		creds := make([]types.Credential, keys)
+		for i := range creds {
+			creds[i] = types.Credential{
+				Kind: types.CredentialPreAuthKey, Identifier: fmt.Sprintf("many-%d", i), Hash: []byte("$x"),
+				UserID: &user.ID, Tags: []string{"tag:other"},
+			}
+		}
+
+		require.NoError(t, db.DB.CreateInBatches(creds, 500).Error)
+
+		var queries atomic.Int64
+
+		require.NoError(t, db.DB.Callback().Query().Before("gorm:query").Register("test:count", func(tx *gorm.DB) {
+			if tx.Statement.Table == "credentials" {
+				queries.Add(1)
+			}
+		}))
+
+		for _, f := range []PreAuthKeyFilter{{Tag: "tag:none"}, {User: *user.TypedID()}, {User: 99999}} {
+			queries.Store(0)
+
+			page, _, err := db.ListPreAuthKeysPage(t.Context(), 0, 2, f)
+			require.NoError(t, err)
+			require.Empty(t, page)
+			require.LessOrEqual(t, queries.Load(), int64(1), "%+v", f)
+		}
+
+		queries.Store(0)
+
+		kept, err := Read(db.DB, func(rx *gorm.DB) ([]types.Credential, error) {
+			return pageCredentials(rx, types.CredentialPreAuthKey, 0, 2,
+				func(rx *gorm.DB) *gorm.DB { return rx },
+				func(*types.Credential) bool { return false })
+		})
+		require.NoError(t, err)
+		require.Empty(t, kept)
+		require.LessOrEqual(t, queries.Load(), int64(15), "a walk of %d rows the SQL selects and Go drops", keys)
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := newSQLiteTestDB(t)
+		require.NoError(t, err)
+		test(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) { test(t, newPostgresTestDB(t)) })
+}
+
 // TestGetPreAuthKeyUnknownMapsToRecordNotFound ensures an unknown (or deleted)
 // pre-auth key resolves to a record-not-found error, which the registration
 // handler maps to a 401 rather than a raw server error.
 func TestGetPreAuthKeyUnknownMapsToRecordNotFound(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	_, err = db.GetPreAuthKey("nonexistent-key")
@@ -417,7 +749,7 @@ func TestGetPreAuthKeyUnknownMapsToRecordNotFound(t *testing.T) {
 //
 // TODO(kradalby): remove in 0.32 with bcrypt/Argon2id support.
 func TestPreAuthKeyLazyRehashesBcrypt(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	user := db.CreateUserForTest("rehash-user")
@@ -448,4 +780,172 @@ func TestPreAuthKeyLazyRehashesBcrypt(t *testing.T) {
 	// Still authenticates against the upgraded hash.
 	_, err = db.GetPreAuthKey(keyStr)
 	require.NoError(t, err)
+}
+
+// TODO(kradalby): remove in 0.32 with bcrypt/Argon2id support.
+func TestPreAuthKeyInvalidatedWhileQueuedOnLegacyLimiter(t *testing.T) {
+	tests := []struct {
+		name       string
+		invalidate func(*HSDatabase, uint64) error
+		wantErr    types.PAKError
+	}{
+		{
+			name:       "expired",
+			invalidate: (*HSDatabase).ExpirePreAuthKey,
+			wantErr:    "authkey expired",
+		},
+		{
+			name:       "revoked",
+			invalidate: (*HSDatabase).RevokePreAuthKey,
+			wantErr:    "authkey revoked",
+		},
+		{name: "deleted", invalidate: (*HSDatabase).DeletePreAuthKey},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := newSQLiteTestDB(t)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+			user := db.CreateUserForTest("queued-user")
+			prefix := "abcdefghijkl"
+			secret := strings.Repeat("b", 64)
+
+			hash, err := bcrypt.GenerateFromPassword([]byte(secret), bcrypt.MinCost)
+			require.NoError(t, err)
+
+			cred := types.Credential{
+				Kind:       types.CredentialPreAuthKey,
+				Identifier: prefix,
+				Hash:       hash,
+				UserID:     &user.ID,
+				Reusable:   true,
+			}
+			require.NoError(t, db.DB.Create(&cred).Error)
+
+			read := make(chan struct{})
+			signalRead := sync.OnceFunc(func() { close(read) })
+
+			require.NoError(t, db.DB.Callback().Query().After("gorm:query").
+				Register("signal_credential_read", func(tx *gorm.DB) {
+					if tx.Statement.Table == "credentials" {
+						signalRead()
+					}
+				}))
+
+			for range cap(legacyHashLimiter) {
+				legacyHashLimiter <- struct{}{}
+			}
+
+			release := sync.OnceFunc(func() {
+				for range cap(legacyHashLimiter) {
+					<-legacyHashLimiter
+				}
+			})
+
+			var (
+				wg     sync.WaitGroup
+				pak    *types.PreAuthKey
+				getErr error
+			)
+
+			defer func() {
+				release()
+				wg.Wait()
+			}()
+
+			wg.Go(func() {
+				pak, getErr = db.GetPreAuthKey(authKeyPrefix + prefix + "-" + secret)
+			})
+
+			select {
+			case <-read:
+			case <-time.After(5 * time.Second):
+				t.Fatal("credential lookup did not read the row")
+			}
+
+			require.NoError(t, tt.invalidate(db, cred.ID))
+			release()
+			wg.Wait()
+
+			if tt.name == "deleted" {
+				require.ErrorIs(t, getErr, ErrPreAuthKeyNotFound)
+
+				return
+			}
+
+			require.NoError(t, getErr)
+			require.NotNil(t, pak)
+			require.NotNil(t, pak.User)
+			assert.Equal(t, user.ID, pak.User.ID)
+			require.ErrorIs(t, pak.Validate(), tt.wantErr)
+		})
+	}
+}
+
+// TestClaimPreAuthKeyWaitsForAnEnd: an end (revoke, expire) written but not
+// yet committed holds the key's row when the claim runs. The claim waits for
+// it, then refuses. On PostgreSQL that needs the claim to read the key after
+// its UPDATE took the row lock; read before, it sees the key as it was and
+// lets the node in. SQLite runs one write transaction at a time, so there the
+// claim's whole transaction waits and the order inside it does not show.
+func TestClaimPreAuthKeyWaitsForAnEnd(t *testing.T) {
+	test := func(t *testing.T, db *HSDatabase) {
+		t.Helper()
+
+		user, err := db.CreateUser(types.User{Name: "wait"})
+		require.NoError(t, err)
+
+		ends := []struct {
+			name string
+			end  func(*gorm.DB, uint64) error
+			want string
+		}{
+			{"revoke", RevokePreAuthKey, "authkey revoked"},
+			{"expire", ExpirePreAuthKey, "authkey expired"},
+		}
+
+		for _, end := range ends {
+			for _, reusable := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, reusable %t", end.name, reusable), func(t *testing.T) {
+					made, err := db.CreatePreAuthKey(user.TypedID(), reusable, false, new(time.Now().Add(time.Hour)), nil)
+					require.NoError(t, err)
+
+					read, err := db.GetPreAuthKey(made.Key)
+					require.NoError(t, err)
+
+					tx := db.DB.Begin()
+					require.NoError(t, tx.Error)
+					require.NoError(t, end.end(tx, read.ID))
+
+					claimed := make(chan error, 1)
+
+					go func() {
+						claimed <- db.Write(func(tx *gorm.DB) error { return ClaimPreAuthKey(tx, read, !reusable) })
+					}()
+
+					select {
+					case err := <-claimed:
+						tx.Rollback()
+						t.Fatalf("the claim did not wait for the end (%v)", err)
+					case <-time.After(200 * time.Millisecond):
+					}
+
+					require.NoError(t, tx.Commit().Error)
+
+					var pakErr types.PAKError
+					require.ErrorAs(t, <-claimed, &pakErr)
+					require.Equal(t, end.want, pakErr.Error())
+				})
+			}
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := newSQLiteTestDB(t)
+		require.NoError(t, err)
+		test(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) { test(t, newPostgresTestDB(t)) })
 }
